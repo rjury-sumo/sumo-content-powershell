@@ -29,7 +29,7 @@ $test = new-ContentSession -endpoint 'au'
 $live = new-ContentSession -endpoint 'us2' -accessid $env:accessidlive -accesskey $env:accesskeylive
 ```
 ## running in docker
-You can use the pre-compiled docker image (based on powershell and includes pester)
+You can use the pre-compiled docker image (ubuntu 24.04 with PowerShell 7.6 LTS, runs as a non-root user), or build it with `docker build -t sumo-content-powershell .`
 To run
 ```
 docker run --env SUMO_DEPLOYMENT=au --env SUMO_ACCESS_ID=$SUMO_ACCESS_ID --env SUMO_ACCESS_KEY=$SUMO_ACCESS_KEY -it rickjury/sumo-content-powershell:latest
@@ -105,7 +105,9 @@ foreach ($f in dir ./sumo-content-powershell/*.ps1) { if ($f.name -inotmatch 'bu
 ```
 
 ## Tests
-A pester test file with some rather incomplete test coverage!
+Requires Pester 5 or later (tested with 5.3 and 6.3).
+- `Invoke-Pester ./sumologic-content.Unit.Tests.ps1` - offline unit tests, no credentials needed.
+- `Invoke-Pester ./sumologic-content.Tests.ps1` - live tests against a Sumo Logic org; needs SUMO_ACCESS_ID and SUMO_ACCESS_KEY.
 
 ## Endpoints
 This folder contains files with sumo api endpoints and automation to bulk generate api code. This generated code in ./src is the basis for most of the module code.
@@ -123,7 +125,6 @@ missing apis such as:
 - archive
 - transformationrules
 - saml
-- servicewhitelist
 - tokens
 - topology
 - passwordpolicy

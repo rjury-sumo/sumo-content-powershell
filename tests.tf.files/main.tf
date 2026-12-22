@@ -4,10 +4,11 @@
 # export SUMOLOGIC_ENVIRONMENT=au
 
 terraform {
+  required_version = ">= 1.3"
   required_providers {
     sumologic = {
       source = "SumoLogic/sumologic"
-      version = "2.3.0"
+      version = "~> 3.5"
     }
   }
 }
@@ -28,7 +29,7 @@ resource "sumologic_collector" "tfcollector" {
 resource "sumologic_http_source" "tfhttp_source" {
     name         = "MyTerraformHTTPSource"
     category     = "my/source/category"
-    collector_id = "${sumologic_collector.tfcollector.id}"
+    collector_id = sumologic_collector.tfcollector.id
 }
 
 # test an impmort

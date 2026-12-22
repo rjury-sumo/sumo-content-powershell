@@ -1,0 +1,11 @@
+.git
+.vscode
+.terraform
+*.tfstate*
+archive
+library
+tests.tf.files
+sumologic-content
+sumo-content-powershell/exports
+output
+data
