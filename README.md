@@ -105,7 +105,9 @@ foreach ($f in dir ./sumo-content-powershell/*.ps1) { if ($f.name -inotmatch 'bu
 ```
 
 ## Tests
-A pester test file with some rather incomplete test coverage!
+Requires Pester 5 or later (tested with 5.3 and 6.3).
+- `Invoke-Pester ./sumologic-content.Unit.Tests.ps1` - offline unit tests, no credentials needed.
+- `Invoke-Pester ./sumologic-content.Tests.ps1` - live tests against a Sumo Logic org; needs SUMO_ACCESS_ID and SUMO_ACCESS_KEY.
 
 ## Endpoints
 This folder contains files with sumo api endpoints and automation to bulk generate api code. This generated code in ./src is the basis for most of the module code.

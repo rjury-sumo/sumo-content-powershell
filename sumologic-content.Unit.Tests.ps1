@@ -1,3 +1,4 @@
+#Requires -Modules @{ ModuleName = 'Pester'; ModuleVersion = '5.0' }
 # Offline unit tests for core functions. No Sumo Logic credentials or network access required:
 # Invoke-WebRequest is mocked in every test that would make a call.
 # Run with: Invoke-Pester ./sumologic-content.Unit.Tests.ps1
