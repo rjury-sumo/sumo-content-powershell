@@ -29,7 +29,7 @@ $test = new-ContentSession -endpoint 'au'
 $live = new-ContentSession -endpoint 'us2' -accessid $env:accessidlive -accesskey $env:accesskeylive
 ```
 ## running in docker
-You can use the pre-compiled docker image (based on powershell and includes pester)
+You can use the pre-compiled docker image (ubuntu 24.04 with PowerShell 7.6 LTS, runs as a non-root user), or build it with `docker build -t sumo-content-powershell .`
 To run
 ```
 docker run --env SUMO_DEPLOYMENT=au --env SUMO_ACCESS_ID=$SUMO_ACCESS_ID --env SUMO_ACCESS_KEY=$SUMO_ACCESS_KEY -it rickjury/sumo-content-powershell:latest
@@ -123,7 +123,6 @@ missing apis such as:
 - archive
 - transformationrules
 - saml
-- servicewhitelist
 - tokens
 - topology
 - passwordpolicy

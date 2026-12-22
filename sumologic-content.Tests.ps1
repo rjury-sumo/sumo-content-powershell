@@ -37,6 +37,10 @@ Describe "sumo-content-apis-tests" {
             $sumo.endpoint | Should -Be $endpoint
         }
 
+        It "deployment shortcut 'au' resolves to the same endpoint"  {
+            (new-ContentSession -endpoint 'au').endpoint | Should -Be $endpoint
+        }
+
         It "websession"  {
             $sumo.WebSession.gettype().name | Should -Be 'WebRequestSession'
         }
@@ -167,8 +171,11 @@ Describe "sumo-content-apis-tests" {
 
     Context "searchjob" -tag "searchjob" {
 
-        It "get-epochDate -epochDate '04/05/2021 12:26:00' -format 'MM/dd/yyyy HH:mm:ss' returns 1617582360000"  {
-            get-epochDate -epochDate '04/05/2021 12:26:00'  -format 'MM/dd/yyyy HH:mm:ss'| Should -Be '1617582360000'
+        # date strings are interpreted as local time, so expected values are derived from the local timezone
+        # (e.g. 1617582360000 in NZ, 1617625560000 in UTC)
+        It "get-epochDate -epochDate '04/05/2021 12:26:00' -format 'MM/dd/yyyy HH:mm:ss' returns local epoch ms"  {
+            $expected = ([DateTimeOffset][datetime]::ParseExact('04/05/2021 12:26:00', 'MM/dd/yyyy HH:mm:ss', $null)).ToUnixTimeMilliseconds()
+            get-epochDate -epochDate '04/05/2021 12:26:00'  -format 'MM/dd/yyyy HH:mm:ss'| Should -Be $expected
         }
 
         It "get-epochDate retuns ms same as get-date to utc epoch" {
@@ -176,12 +183,18 @@ Describe "sumo-content-apis-tests" {
            
         }
 
-        It "get-epochDate -epochDate '04/05/2021 12:26:00' auto returns 1617582360000"  {
-            get-epochDate -epochDate '04/05/2021 12:26:00' -format 'auto' | Should -Be '1617582360000'
+        It "get-epochDate -epochDate '04/05/2021 12:26:00' auto returns local epoch ms"  {
+            $expected = ([DateTimeOffset][datetime]::ParseExact('04/05/2021 12:26:00', 'MM/dd/yyyy HH:mm:ss', $null)).ToUnixTimeMilliseconds()
+            get-epochDate -epochDate '04/05/2021 12:26:00' -format 'auto' | Should -Be $expected
         }
 
-        It "get-DateStringFromEpoch  -epoch 1620176608000 returns 05/05/2021 13:03:28" {
-            get-DateStringFromEpoch  -epoch 1620176608000 | Should -Be '05/05/2021 13:03:28'
+        It "get-DateStringFromEpoch  -epoch 1620176608000 returns local time string (05/05/2021 13:03:28 in NZ)" {
+            $expected = [DateTimeOffset]::FromUnixTimeMilliseconds(1620176608000).LocalDateTime.ToString('MM/dd/yyyy HH:mm:ss', [cultureinfo]::InvariantCulture)
+            get-DateStringFromEpoch  -epoch 1620176608000 | Should -Be $expected
+        }
+
+        It "get-epochDate and get-DateStringFromEpoch round trip" {
+            get-DateStringFromEpoch -epoch (get-epochDate -epochDate '04/05/2021 12:26:00' -format 'MM/dd/yyyy HH:mm:ss') | Should -Be '04/05/2021 12:26:00'
         }
 
         It "get-timeslices returns valid timeslice array" {
@@ -318,11 +331,11 @@ Describe "sumo-content-apis-tests" {
 
     Context "account" -tag "account" {
         It "get usageforecast returns number of days > 0" {
-            (Get-AccountUsageForecast -sumo_session $test -numberOfDays 7).remainingDays | Should -BeGreaterThan 0
+            (Get-AccountUsageForecast -sumo_session $sumo -numberOfDays 7).remainingDays | Should -BeGreaterThan 0
         }
 
         It "get usageforecast returns number of days > 0 with no number specified" {
-            (Get-AccountUsageForecast -sumo_session $test ).remainingDays | Should -BeGreaterThan 0
+            (Get-AccountUsageForecast -sumo_session $sumo ).remainingDays | Should -BeGreaterThan 0
         }
 
     }

@@ -87,23 +87,13 @@ function new-ContentSession() {
         [parameter(Mandatory = $false)][ValidateSet('true', 'false')][string] $isAdminMode = "false"
 
     )
+    $endpoint = Resolve-SumoEndpoint -endpoint $endpoint
+
+    if (-not $accessid -or -not $accesskey) {
+        throw "accessid and accesskey are required (or set SUMO_ACCESS_ID and SUMO_ACCESS_KEY)"
+    }
     $Credential = New-Object System.Management.Automation.PSCredential $accessid, ($accesskey | ConvertTo-SecureString -AsPlainText -Force )
 
-    # default endpoint
-    if ($endpoint -match '^(au|ca|de|eu|fed|jap|in|us2)$') {
-        $endpoint = ("https://api.SERVER.sumologic.com" -replace "SERVER", $endpoint)
-    }
-
-    if ($endpoint -eq 'prod') {
-        $endpoint = "https://api.sumologic.com" 
-    }
-    
-    if ($endpoint) { } else { $endpoint = "https://api.us2.sumologic.com" }
-    $endpoint = $endpoint -replace "\/$", ""
-    if ($endpoint -notmatch "^https://api.[a-z0-9\.]+\.sumologic.com$") {
-        Write-Error "endpoint: $endpoint must be a valid API endpoint: not match ^https://api.[a-z0-9\.]+\.sumologic.com$"
-        #exit 1
-    }
     $uri = (@($endpoint, 'api/v2', 'content/folders/personal') -join "/") -replace '//v2', '/v2'
     Write-Verbose "establish session to: $uri for $accessid"
     $res = Invoke-WebRequest -Uri $uri -method Get -Credential $Credential -SessionVariable webSession
@@ -118,6 +108,58 @@ function new-ContentSession() {
     }
 }
 
+
+<#
+    .DESCRIPTION
+    Resolve a deployment shortcut (au, ca, ch, de, eu, fed, in, jp, kr, us2, prod/us1) or full URL
+    to a Sumo Logic API endpoint. Throws if the result is not an https://api.*.sumologic.com endpoint,
+    so credentials are never sent to a non Sumo Logic host.
+
+    .EXAMPLE
+    Resolve-SumoEndpoint -endpoint au    # https://api.au.sumologic.com
+#>
+function Resolve-SumoEndpoint {
+    Param(
+        [parameter(Mandatory = $false)][string] $endpoint
+    )
+    $endpoint = "$endpoint".Trim()
+
+    # legacy alias kept for backwards compatibility
+    if ($endpoint -eq 'jap') { $endpoint = 'jp' }
+
+    if ($endpoint -match '^(au|ca|ch|de|eu|fed|in|jp|kr|us2)$') {
+        $endpoint = "https://api.$($endpoint.ToLower()).sumologic.com"
+    }
+    elseif ($endpoint -match '^(prod|us1)$') {
+        $endpoint = "https://api.sumologic.com"
+    }
+    elseif (-not $endpoint) {
+        $endpoint = "https://api.us2.sumologic.com"
+    }
+
+    $endpoint = $endpoint -replace '/+$', ''
+    if ($endpoint -notmatch '^https://api(\.[a-z0-9-]+)*\.sumologic\.com$') {
+        throw "endpoint: '$endpoint' is not a valid Sumo Logic API endpoint (expected https://api[.<deployment>].sumologic.com or a deployment code)"
+    }
+    return $endpoint
+}
+
+<#
+    .DESCRIPTION
+    Returns a copy of a JSON string, hashtable or object as JSON with secret values masked.
+    Used so -Verbose output never prints keys, secrets or passwords.
+#>
+function Hide-SumoSecrets {
+    Param(
+        [parameter()] $in
+    )
+    if ($null -eq $in) { return '' }
+    $text = if ($in -is [string]) { $in } else { $in | ConvertTo-Json -Depth 100 -Compress }
+    $secretKeys = 'key|accessKey|accesskey|clientSecret|secret|password|privateKey|authToken|token_value|credentials?|apiKey'
+    # mask "name": "value" (and "name": value for non strings) in JSON
+    $text = $text -replace "(?i)(`"(?:$secretKeys)`"\s*:\s*)(`"(?:[^`"\\]|\\.)*`"|[^,}\]\s]+)", '$1"********"'
+    return $text
+}
 
 function getQueryString([hashtable]$form) {
     $sections = $form.GetEnumerator() | Sort-Object -Property Name | ForEach-Object {
@@ -201,20 +243,21 @@ function invoke-sumo {
             $uri += "?" + $qStr
         }
 
-        Write-Verbose "headers:`n$($headers | convertto-json -depth 100 -compress)"
+        Write-Verbose "headers:`n$(Hide-SumoSecrets $headers)"
         if ($body) {
             if ($body.gettype().Name -eq "String") {
                 # it's already probably json
             }
             else {
-                if ($headers['content-type'] = "application/json") {
+                $contentType = $headers['content-type']
+                if (-not $contentType -or $contentType -match '^application/json') {
                     $body = $body | ConvertTo-Json -Depth 100 -Compress
                 }
                 else {
                     Write-Verbose "custom body content passed as is due to content-type: $($headers['content-type'])"
                 }
             }
-            write-verbose "body: `n$body"
+            write-verbose "body: `n$(Hide-SumoSecrets $body)"
             $response = Invoke-WebRequest -Uri $uri -method $method -WebSession $session.WebSession -Headers $headers -Body $body -SkipHttpErrorCheck
     
   #      }
@@ -226,11 +269,15 @@ function invoke-sumo {
         }
     }
     else {
-        Write-Error "you must supply a valid session object to invoke-sumo"
-        break
+        throw "you must supply a valid session object to invoke-sumo"
     }
 
-    Write-Verbose ($response | Out-String)
+    if ($response.Content -is [string]) {
+        Write-Verbose "response: $($response.StatusCode) $($response.StatusDescription)`n$(Hide-SumoSecrets $response.Content)"
+    }
+    else {
+        Write-Verbose "response: $($response.StatusCode) $($response.StatusDescription) ($($response.RawContentLength) bytes non-text content)"
+    }
 
     #if ($response.statuscode -gt 0 -and $returnResponse -ne 1) {
     if ($response.statuscode -gt 399) {
@@ -5533,8 +5580,6 @@ function New-SearchBatchJob {
 }
 
 
-######################################################### servicewhitelist.ps1 functions ##############################################################
-
 ######################################################### slos.ps1 functions ##############################################################
 
 <#
@@ -5996,6 +6041,8 @@ function Get-Users {
 
 ######################################################### Export Functions ##############################################################
 #Export-ModuleMember -Cmdlet new-ContentSession
+#Export-ModuleMember -Cmdlet Resolve-SumoEndpoint
+#Export-ModuleMember -Cmdlet Hide-SumoSecrets
 #Export-ModuleMember -Function getQueryString
 #Export-ModuleMember -Cmdlet invoke-sumo
 #Export-ModuleMember -Cmdlet copy-proppy
