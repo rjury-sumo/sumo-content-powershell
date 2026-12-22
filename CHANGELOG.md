@@ -12,6 +12,7 @@
 - removed empty servicewhitelist.ps1 (API is now serviceAllowlist).
 - tests: added offline unit tests (sumologic-content.Unit.Tests.ps1); fixed usage forecast tests that passed without running.
 - tests: date tests no longer hard-code the NZ timezone, so they pass in UTC containers/CI.
+- terraform test config: SumoLogic provider 2.3.0 -> ~> 3.5 (validated and planned with 3.5.2), removed deprecated interpolation syntax.
 
 ## 1.0.13 (Sep  22 2022)
 refactor get-FolderContent to get-folderGlobalContent
