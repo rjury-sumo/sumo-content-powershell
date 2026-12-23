@@ -1,3 +1,8 @@
+# ---------------------------------------------------------------------------------------------
+# GENERATED FILE - do not edit. Edit the .ps1 files in this folder and run ./_build.ps1
+# ---------------------------------------------------------------------------------------------
+
+#region _core.ps1
 <#
     .SYNOPSIS
     Powershell functions to export content from sumologic content and folder apis. https://api.sumologic.com/docs/#tag/contentManagement
@@ -79,6 +84,8 @@ $global:scriptDir = Split-Path -Path $MyInvocation.MyCommand.Definition -Parent
     SumoAPISession. Contains endpoint, Name, isAdminMode and WebSession properties
 #>
 function new-ContentSession() {
+    # the access key arrives as plain text (parameter or SUMO_ACCESS_KEY env var); see BP-25 in docs/dev/best-practice-improvements.md
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingConvertToSecureStringWithPlainText', '', Justification = 'key is supplied as plain text by design until -Credential support (BP-25)')]
     Param(
         [parameter(Mandatory = $false)][string] $endpoint = $env:SUMO_DEPLOYMENT,
         [parameter(Mandatory = $false)][string] $accessid = $env:SUMO_ACCESS_ID,
@@ -87,23 +94,13 @@ function new-ContentSession() {
         [parameter(Mandatory = $false)][ValidateSet('true', 'false')][string] $isAdminMode = "false"
 
     )
+    $endpoint = Resolve-SumoEndpoint -endpoint $endpoint
+
+    if (-not $accessid -or -not $accesskey) {
+        throw "accessid and accesskey are required (or set SUMO_ACCESS_ID and SUMO_ACCESS_KEY)"
+    }
     $Credential = New-Object System.Management.Automation.PSCredential $accessid, ($accesskey | ConvertTo-SecureString -AsPlainText -Force )
 
-    # default endpoint
-    if ($endpoint -match '^(au|ca|de|eu|fed|jap|in|us2)$') {
-        $endpoint = ("https://api.SERVER.sumologic.com" -replace "SERVER", $endpoint)
-    }
-
-    if ($endpoint -eq 'prod') {
-        $endpoint = "https://api.sumologic.com" 
-    }
-    
-    if ($endpoint) { } else { $endpoint = "https://api.us2.sumologic.com" }
-    $endpoint = $endpoint -replace "\/$", ""
-    if ($endpoint -notmatch "^https://api.[a-z0-9\.]+\.sumologic.com$") {
-        Write-Error "endpoint: $endpoint must be a valid API endpoint: not match ^https://api.[a-z0-9\.]+\.sumologic.com$"
-        #exit 1
-    }
     $uri = (@($endpoint, 'api/v2', 'content/folders/personal') -join "/") -replace '//v2', '/v2'
     Write-Verbose "establish session to: $uri for $accessid"
     $res = Invoke-WebRequest -Uri $uri -method Get -Credential $Credential -SessionVariable webSession
@@ -119,11 +116,201 @@ function new-ContentSession() {
 }
 
 
+<#
+    .DESCRIPTION
+    Resolve a deployment shortcut (au, ca, ch, de, eu, fed, in, jp, kr, us2, prod/us1) or full URL
+    to a Sumo Logic API endpoint. Throws if the result is not an https://api.*.sumologic.com endpoint,
+    so credentials are never sent to a non Sumo Logic host.
+
+    .EXAMPLE
+    Resolve-SumoEndpoint -endpoint au    # https://api.au.sumologic.com
+#>
+function Resolve-SumoEndpoint {
+    Param(
+        [parameter(Mandatory = $false)][string] $endpoint
+    )
+    $endpoint = "$endpoint".Trim()
+
+    # legacy alias kept for backwards compatibility
+    if ($endpoint -eq 'jap') { $endpoint = 'jp' }
+
+    if ($endpoint -match '^(au|ca|ch|de|eu|fed|in|jp|kr|us2)$') {
+        $endpoint = "https://api.$($endpoint.ToLower()).sumologic.com"
+    }
+    elseif ($endpoint -match '^(prod|us1)$') {
+        $endpoint = "https://api.sumologic.com"
+    }
+    elseif (-not $endpoint) {
+        $endpoint = "https://api.us2.sumologic.com"
+    }
+
+    $endpoint = $endpoint -replace '/+$', ''
+    if ($endpoint -notmatch '^https://api(\.[a-z0-9-]+)*\.sumologic\.com$') {
+        throw "endpoint: '$endpoint' is not a valid Sumo Logic API endpoint (expected https://api[.<deployment>].sumologic.com or a deployment code)"
+    }
+    return $endpoint
+}
+
+<#
+    .DESCRIPTION
+    Returns a copy of a JSON string, hashtable or object as JSON with secret values masked.
+    Used so -Verbose output never prints keys, secrets or passwords.
+#>
+function Hide-SumoSecrets {
+    Param(
+        [parameter()] $in
+    )
+    if ($null -eq $in) { return '' }
+    $text = if ($in -is [string]) { $in } else { $in | ConvertTo-Json -Depth 100 -Compress }
+    $secretKeys = 'key|accessKey|accesskey|clientSecret|secret|password|privateKey|authToken|token_value|credentials?|apiKey'
+    # mask "name": "value" (and "name": value for non strings) in JSON
+    $text = $text -replace "(?i)(`"(?:$secretKeys)`"\s*:\s*)(`"(?:[^`"\\]|\\.)*`"|[^,}\]\s]+)", '$1"********"'
+    return $text
+}
+
 function getQueryString([hashtable]$form) {
     $sections = $form.GetEnumerator() | Sort-Object -Property Name | ForEach-Object {
         "{0}={1}" -f ([System.Web.HttpUtility]::UrlEncode($_.Name)), ([System.Web.HttpUtility]::UrlEncode($_.Value))
     }
     $sections -join "&"
+}
+
+# private: error text for an async job (content export, folder, dashboard report, search) that did not
+# succeed. Distinguishes a job the API reported as failed (with its reason) from one that ran out of polls.
+function _GetSumoJobFailureMessage {
+    param([string] $what, $jobState, [int] $tries, [string] $status)
+    if (-not $status) { $status = "$($jobState.status)" }
+    $reason = @($jobState.error.message, $jobState.statusMessage, $jobState.error.code) | Where-Object { $_ } | Select-Object -First 1
+    if ($status -and $status -notmatch '^(InProgress|NOT STARTED|GATHERING RESULTS.*)$') {
+        return "$what ended with status '$status'" + $(if ($reason) { ": $reason" } else { '' })
+    }
+    return "$what timed out after $tries polls (last status: '$status'). Increase the max tries / poll interval parameters."
+}
+
+# Retry settings used by invoke-sumo. Override per call with invoke-sumo -maxRetries.
+$script:SumoRetryPolicy = @{
+    MaxRetries       = 3
+    BaseDelaySeconds = 1
+    MaxDelaySeconds  = 30
+}
+
+# private: seconds to wait before retry number $attempt (1-based).
+# Uses the Retry-After header (seconds or an HTTP date) when present, otherwise exponential backoff with jitter.
+function _GetSumoRetryDelay {
+    param($response, [int] $attempt)
+    $policy = $script:SumoRetryPolicy
+    $delay = $null
+
+    if ($response -and $response.Headers -and $response.Headers.ContainsKey('Retry-After')) {
+        $retryAfter = "$(@($response.Headers['Retry-After'])[0])".Trim()
+        $seconds = 0
+        $date = [datetimeoffset]::MinValue
+        if ([int]::TryParse($retryAfter, [ref]$seconds)) {
+            $delay = $seconds
+        }
+        elseif ([datetimeoffset]::TryParse($retryAfter, [ref]$date)) {
+            $delay = ($date - [datetimeoffset]::UtcNow).TotalSeconds
+        }
+    }
+
+    if ($null -eq $delay) {
+        $base = $policy.BaseDelaySeconds * [math]::Pow(2, $attempt - 1)
+        $delay = $base + (Get-Random -Minimum 0.0 -Maximum ([math]::Max($policy.BaseDelaySeconds, 0.001) * 0.25))
+    }
+    return [math]::Min([math]::Max($delay, 0), $policy.MaxDelaySeconds)
+}
+
+# private: sends the request, retrying rate limits (429) for any method, and 502/503/504 or network errors
+# for idempotent methods only. Returns the final response, or $null after writing the error for a network
+# failure (the same outcome as before retries were added).
+function _InvokeSumoWebRequestWithRetry {
+    param([hashtable] $request, [int] $maxRetries)
+    $idempotent = "$($request.Method)".ToUpper() -in @('GET', 'HEAD', 'PUT', 'DELETE', 'OPTIONS')
+    $attempt = 0
+
+    while ($true) {
+        $response = $null
+        $networkError = $null
+        try {
+            $response = Invoke-WebRequest @request
+        }
+        catch {
+            $networkError = $_
+        }
+
+        $retryable = if ($networkError) { $idempotent }
+        else { $response.StatusCode -eq 429 -or ($idempotent -and $response.StatusCode -in @(502, 503, 504)) }
+
+        if (-not $retryable -or $attempt -ge $maxRetries) {
+            if ($networkError) {
+                Write-Error -ErrorRecord $networkError
+                return $null
+            }
+            return $response
+        }
+
+        $attempt++
+        $delay = _GetSumoRetryDelay -response $response -attempt $attempt
+        $reason = if ($networkError) { "network error: $($networkError.Exception.Message)" } else { "HTTP $($response.StatusCode)" }
+        Write-Verbose ("retry {0} of {1} for {2} {3} after {4}; waiting {5:N1}s" -f $attempt, $maxRetries, $request.Method, $request.Uri, $reason, $delay)
+        Start-Sleep -Milliseconds ([int]($delay * 1000))
+    }
+}
+
+# private: builds Write-Error parameters for an HTTP error response, so invoke-sumo can write ONE structured
+# error record. Handles both Sumo error formats: { id, code, message } and { id, errors: [ { code, message } ] },
+# and non JSON bodies (e.g. an HTML 502 page from a proxy).
+function _GetSumoApiErrorInfo {
+    param($response, [string] $method, [string] $uri)
+    $status = [int]$response.StatusCode
+    $apiCode = $null
+    $apiMessage = $null
+    $requestId = $null
+
+    if ($response.Content -is [string] -and $response.Content) {
+        $r = $null
+        # only parse what looks like JSON: errors from a failed parse, even caught ones, show up in the
+        # caller's -ErrorVariable, which would make one API error look like several
+        if ($response.Content -match '^\s*[\{\[]') {
+            try { $r = $response.Content | ConvertFrom-Json -Depth 100 -ErrorAction Stop } catch { $r = $null }
+        }
+        if ($r) {
+            $requestId = $r.id
+            if ($r.errors) {
+                $apiCode = (@($r.errors) | ForEach-Object { $_.code } | Where-Object { $_ }) -join ', '
+                $apiMessage = (@($r.errors) | ForEach-Object { if ($_.message) { $_.message } else { "$_" } }) -join '; '
+            }
+            if (-not $apiCode) { $apiCode = $r.code }
+            if (-not $apiMessage) { $apiMessage = $r.message }
+        }
+        else {
+            $text = $response.Content.Trim()
+            $apiMessage = if ($text.Length -gt 200) { $text.Substring(0, 200) + '...' } else { $text }
+        }
+    }
+
+    $parts = @("$method $uri returned $status $($response.StatusDescription)".Trim())
+    if ($apiCode) { $parts += "code: $apiCode" }
+    if ($apiMessage) { $parts += "message: $apiMessage" }
+    if ($requestId) { $parts += "request id: $requestId" }
+
+    $category = switch ($status) {
+        400 { 'InvalidArgument' }
+        401 { 'AuthenticationError' }
+        403 { 'PermissionDenied' }
+        404 { 'ObjectNotFound' }
+        409 { 'ResourceExists' }
+        422 { 'InvalidData' }
+        429 { 'LimitsExceeded' }
+        default { if ($status -ge 500) { 'ConnectionError' } else { 'NotSpecified' } }
+    }
+
+    return @{
+        Message      = "Sumo API error: " + ($parts -join '. ')
+        ErrorId      = "SumoApi.$status"
+        Category     = $category
+        TargetObject = $response
+    }
 }
 
 
@@ -159,6 +346,20 @@ function getQueryString([hashtable]$form) {
     .PARAMETER keyName
     Many API objects return one top level key containing an array of the actual objects. To simplify later coding we can just return the children of this object. For exmaple 'dashboards'
 
+    .PARAMETER maxRetries
+    How many times to retry a request that was rate limited (HTTP 429), or, for GET/HEAD/PUT/DELETE/OPTIONS only,
+    one that failed with 502/503/504 or a network error. Waits for the Retry-After header if the API sends one,
+    otherwise backs off exponentially (1, 2, 4 ... seconds, max 30). Default: $SumoRetryPolicy.MaxRetries (3). 0 disables retries.
+    POST/PATCH are not retried on 5xx or network errors because the request may already have been applied.
+
+    .NOTES
+    Errors: an HTTP status of 400 or more writes ONE error record (ErrorId 'SumoApi.<status>', with the API's
+    error code and message, and the response as TargetObject) and, for backwards compatibility, still returns
+    the response object. Use -ErrorAction Stop or try/catch to stop on API errors.
+
+    .EXAMPLE
+    try { invoke-sumo -path "dashboards/doesnotexist" -ErrorAction Stop } catch { $_.FullyQualifiedErrorId; $_.TargetObject.StatusCode }
+
     .EXAMPLE
     invoke-sumo -path "content/folders/personal"
 
@@ -181,72 +382,64 @@ function invoke-sumo {
         [parameter()][string] $v = "v2",
         [parameter()][Hashtable] $headers,
         [parameter()][bool]$returnResponse = $false, #,
-        [parameter()][string] $keyName
-  #      [parameter()][string] $filepath
+        [parameter()][string] $keyName,
+        [parameter()][ValidateRange(0, 10)][int] $maxRetries = $script:SumoRetryPolicy.MaxRetries
     )
 
-    if ($session -and $session.endpoint) { 
-        if ($headers) { } else {
-            $headers = @{
-                "content-type" = "application/json";
-                "accept"       = "*/*";
-                "isAdminMode"  = $session.isAdminMode
-            }
-        }
+    if (-not ($session -and $session.endpoint)) {
+        throw "you must supply a valid session object to invoke-sumo"
+    }
 
-        $uri = (@($session.endpoint, "api/$v", $path) -join "/") -replace '//v', '/v'
-        write-verbose "session: $($session.name) invoke_sumo $uri $method isAdminMode: $($session.isAdminMode)"
-        if ($params) {
-            $qStr = getQueryString($params)
-            $uri += "?" + $qStr
+    if (-not $headers) {
+        $headers = @{
+            "content-type" = "application/json";
+            "accept"       = "*/*";
+            "isAdminMode"  = $session.isAdminMode
         }
+    }
 
-        Write-Verbose "headers:`n$($headers | convertto-json -depth 100 -compress)"
-        if ($body) {
-            if ($body.gettype().Name -eq "String") {
-                # it's already probably json
+    $uri = (@($session.endpoint, "api/$v", $path) -join "/") -replace '//v', '/v'
+    write-verbose "session: $($session.name) invoke_sumo $uri $method isAdminMode: $($session.isAdminMode)"
+    if ($params) {
+        $qStr = getQueryString($params)
+        $uri += "?" + $qStr
+    }
+
+    Write-Verbose "headers:`n$(Hide-SumoSecrets $headers)"
+    $request = @{
+        Uri                = $uri
+        Method             = $method
+        WebSession         = $session.WebSession
+        Headers            = $headers
+        SkipHttpErrorCheck = $true
+    }
+    if ($body) {
+        if ($body.gettype().Name -ne "String") {
+            $contentType = $headers['content-type']
+            if (-not $contentType -or $contentType -match '^application/json') {
+                $body = $body | ConvertTo-Json -Depth 100 -Compress
             }
             else {
-                if ($headers['content-type'] = "application/json") {
-                    $body = $body | ConvertTo-Json -Depth 100 -Compress
-                }
-                else {
-                    Write-Verbose "custom body content passed as is due to content-type: $($headers['content-type'])"
-                }
+                Write-Verbose "custom body content passed as is due to content-type: $($headers['content-type'])"
             }
-            write-verbose "body: `n$body"
-            $response = Invoke-WebRequest -Uri $uri -method $method -WebSession $session.WebSession -Headers $headers -Body $body -SkipHttpErrorCheck
-    
-  #      }
- #       elseif ($filepath) {
- #           $response = Invoke-WebRequest -Uri $uri -method $method -WebSession $session.WebSession -Headers $headers -SkipHttpErrorCheck -OutFile "$filepath"
-
-        } else {
-            $response = Invoke-WebRequest -Uri $uri -method $method -WebSession $session.WebSession -Headers $headers -SkipHttpErrorCheck
         }
+        write-verbose "body: `n$(Hide-SumoSecrets $body)"
+        $request['Body'] = $body
+    }
+
+    $response = _InvokeSumoWebRequestWithRetry -request $request -maxRetries $maxRetries
+
+    if ($response.Content -is [string]) {
+        Write-Verbose "response: $($response.StatusCode) $($response.StatusDescription)`n$(Hide-SumoSecrets $response.Content)"
     }
     else {
-        Write-Error "you must supply a valid session object to invoke-sumo"
-        break
+        Write-Verbose "response: $($response.StatusCode) $($response.StatusDescription) ($($response.RawContentLength) bytes non-text content)"
     }
 
-    Write-Verbose ($response | Out-String)
-
-    #if ($response.statuscode -gt 0 -and $returnResponse -ne 1) {
     if ($response.statuscode -gt 399) {
-        Write-Error "invoke-sumo $uri returned: $($response.statuscode) StatusDescription $($response.StatusDescription)" 
-        $r = $response.content | ConvertFrom-Json -Depth 100
-
-        if ($r) {
-
-            if ($r.id) {
-                Write-Error "invoke-sumo error id: $($r.id)"
-            }
-
-            if ($r.errors) {
-                Write-Error "invoke sumo errors: $($r.errors)"
-            }
-        }
+        $errorInfo = _GetSumoApiErrorInfo -response $response -method $method -uri $uri
+        Write-Error @errorInfo
+        # backwards compatibility: callers have always received the response object on error
         return $response
     }
 
@@ -303,21 +496,26 @@ function invoke-sumo {
 
 <#
     .DESCRIPTION
-    Returns a clone of the $to object.
-    
-    with -props and -from 
-    will copy properties from to cloned object
-    
-    with -replace_props, -replace_pattern, -with 
-    Text substitution of properties specified in either regex mode (default) or with -replace_mode 'text' change a text only mode.
-    If the property substitution is for a string property text replace is vs the string value.
-    Otherwise the replace is vs a 'json-ified' string of the object, which is then converted-back from json.
+    Returns a new object: a deep clone of -to (or of -from when -to is not given), optionally with
+    properties copied from -from and with text substitutions applied. The inputs are never modified.
+
+    with -from and -to
+    copies the -props properties that exist on -from onto the clone of -to.
+
+    with -replace_props, -replace_pattern, -with
+    Text substitution of the properties listed, in regex mode (default) or with -replace_mode 'text' a plain text mode.
+    If the property is a string the replace is vs the string value.
+    Otherwise the replace is vs a 'json-ified' string of the property, which is then converted back from json.
 
     .PARAMETER from
-    source object (typically say a dashboard, ource, collector)
+    source object to copy -props from (typically a dashboard, source or collector).
+    If -to is not given, -from is cloned as the base.
 
     .PARAMETER to
-    optional target object to clone from. If none is supplied 'from' is cloned as base.
+    target object to clone as the base of the result.
+
+    .PARAMETER props
+    properties to copy from -from to the clone of -to. Only properties that exist on -from are copied.
 
     .PARAMETER replace_props
     optional: property array in which to replace using replace_pattern and with.
@@ -325,22 +523,22 @@ function invoke-sumo {
     .PARAMETER replace_pattern
     requires replace_props
     pattern of text to replace. if property is string replacement is vs string, if not is vs a 'json-ified' verion of the object.
-    
-    .PARAMETER mode
+
+    .PARAMETER replace_mode
     requires replace_props
-    choose between default regex or string mode
-    
+    'regex' (default) or any other value for plain text mode, e.g. 'text'
+
     .PARAMETER with
     requires replace_props
     text to replace with
 
     .EXAMPLE
-    copy-proppy -from $my_dashboard -replace-props @('title','description') -replace_pattern 'test' -with 'prod'
-    clone the 'from' dasboard object and return a new object with replacements of text in title and description properties.
-    
+    copy-proppy -to $my_dashboard -replace_props @('title','description') -replace_pattern 'test' -with 'prod'
+    clone the dashboard and return a new object with replacements of text in title and description properties.
+
     .EXAMPLE
     copy-proppy -from $resource['source'] -to $resource['source2'] -props @("name")
-    Copies a property 'name' from one source to another, outputting a new object.
+    returns a clone of source2 with the name property copied from source.
 
     .OUTPUTS
     PSCustomObject.
@@ -348,52 +546,53 @@ function invoke-sumo {
 function copy-proppy {
     param (
         [Parameter(Mandatory = $false)] $from,
-        [Parameter(Mandatory = $true)] $to,
+        [Parameter(Mandatory = $false)] $to,
         [Parameter(Mandatory = $false)] $props = @("filters", "manualPrefixRegexp", "defaultDateFormats", "name", "description"),
         [Parameter(Mandatory = $false)] $replace_props = @(),
         [Parameter(Mandatory = $false)] $replace_pattern,
         [Parameter(Mandatory = $false)] $replace_mode = 'regex',
         [Parameter(Mandatory = $false)] $with
-
     )
 
-    #write-verbose ($from | out-string)
-    #write-verbose ($to | out-string )
-    
-    # make a new copy of the object
-    # note $to is optional
-    if ($from -eq $null ) {
-        $from = $to | ConvertTo-Json -Depth 100 | ConvertFrom-Json -Depth 100  
-    } 
+    if ($null -eq $from -and $null -eq $to) {
+        throw "copy-proppy: supply -to (the object to clone) and/or -from"
+    }
 
-    $out = $from | ConvertTo-Json -Depth 10 | ConvertFrom-Json -Depth 10  
+    # deep clone via JSON. -Depth 100 matches the rest of the module: nested objects such as dashboard
+    # panels and layouts are deeper than 10 levels and would otherwise be silently truncated.
+    $base = if ($null -ne $to) { $to } else { $from }
+    $out = $base | ConvertTo-Json -Depth 100 | ConvertFrom-Json -Depth 100
 
-    if ($props -and ( compare-object -DifferenceObject $from -ReferenceObject $to -IncludeEqual) -eq $false ) {
+    # copy properties from -from onto the clone of -to
+    if ($null -ne $from -and $null -ne $to -and $props) {
+        $source = $from | ConvertTo-Json -Depth 100 | ConvertFrom-Json -Depth 100
+        $sourceNames = @($source.PSObject.Properties.Name)
         foreach ($p in $props) {
-            $out.$p = $from.$p
+            if ($p -in $sourceNames) {
+                $out | Add-Member -NotePropertyName $p -NotePropertyValue $source.$p -Force
+            }
         }
     }
-    
+
     # do replacements on properties if requested.
-    if ($from -and $replace_props) {
-        foreach ($p in $replace_props) {
-            if (($out.$p).gettype().name -eq 'String') {
-                if ($replace_mode -eq 'regex') {
-                    $out.$p = ($out.$p) -replace $replace_pattern, $with 
-                }
-                else {
-                    $out.$p = ($out.$p).replace($replace_pattern, $with)
-                }
+    foreach ($p in $replace_props) {
+        if ($null -eq $out.$p) {
+            Write-Verbose "copy-proppy: property '$p' is empty or missing, no replacement done"
+            continue
+        }
+        if ($out.$p -is [string]) {
+            if ($replace_mode -eq 'regex') {
+                $out.$p = ($out.$p) -replace $replace_pattern, $with
             }
             else {
-                Write-Verbose "try json replace on non-string property $p.getenumerator()"
-                if ($replace_mode -eq 'regex') {
-                    $out.$p = (($out.$p | ConvertTo-Json -Depth 100) -replace $replace_pattern, $with ) | convertfrom-json -depth 100
-                }
-                else {
-                    $out.$p = (($out.$p | ConvertTo-Json -Depth 20).replace($replace_pattern, $with) ) | convertfrom-json -depth 100
-                }
+                $out.$p = ($out.$p).replace($replace_pattern, $with)
             }
+        }
+        else {
+            Write-Verbose "copy-proppy: json replace on non-string property $p"
+            $json = $out.$p | ConvertTo-Json -Depth 100
+            $json = if ($replace_mode -eq 'regex') { $json -replace $replace_pattern, $with } else { $json.replace($replace_pattern, $with) }
+            $out.$p = $json | ConvertFrom-Json -Depth 100
         }
     }
 
@@ -493,8 +692,9 @@ function batchReplace {
     $out = $json | ConvertFrom-Json -Depth 100
     return $out
 }
+#endregion _core.ps1
 
-######################################################### accesskeys.ps1 functions ##############################################################
+#region accesskeys.ps1
 # auto generated by srcgen accessKeys 11/17/2020 2:22:04 PM 
 
 
@@ -613,10 +813,9 @@ function Get-AccessKey {
      )
      return (invoke-sumo -path "accessKeys/$id" -method PUT -session $sumo_session -v 'v1' -body $body )
  }
- 
- 
+#endregion accesskeys.ps1
 
-######################################################### account.ps1 functions ##############################################################
+#region account.ps1
 <#
     .DESCRIPTION
     /v1/account/status,get
@@ -774,8 +973,9 @@ function Get-AccountUsageReportJobStatus {
         return (invoke-sumo -path "account/usage/report/$jobId/status" -method GET -session $sumo_session -v 'v1')
 
  }
+#endregion account.ps1
 
-######################################################### apps.ps1 functions ##############################################################
+#region apps.ps1
 # auto generated by srcgen apps 11/17/2020 2:22:04 PM 
 
 
@@ -965,53 +1165,327 @@ function Install-SumoApp {
     Write-Verbose ($appDefinition |ConvertTo-Json)
     return (invoke-sumo -path "apps/$uuid/install" -method POST -session $sumo_session -v 'v1' -body $appDefinition )
 }
- 
- 
- 
- 
+#endregion apps.ps1
 
-######################################################### archive.ps1 functions ##############################################################
+#region collectors.ps1
+# Collector Management API (v1): collectors, upgrades and bulk source changes.
+# Single-source functions (New-Source, Set-Source, Remove-Source) are in sources.ps1.
+# See docs/collectors.md for usage, and docs/dev/collectors-enhancement-plan.md for the design.
 
-######################################################### collectors.ps1 functions ##############################################################
+# ================================================================ private helpers
+# Functions whose name starts with '_' are not exported by _build.ps1.
+
+# private: calls invoke-sumo for a v1 API and returns a result object with a reliable success flag.
+# Returns [pscustomobject]@{ Ok; StatusCode; Content (parsed JSON or $null); ETag; Message; Response }.
+# Sends the full default header set plus If-Match when -etag is given (invoke-sumo replaces all default
+# headers when -headers is passed). Retries (429/5xx) and error parsing come from invoke-sumo itself.
+function _InvokeSumoV1 {
+    param(
+        [SumoAPISession] $session,
+        [Parameter(Mandatory)][string] $path,
+        [string] $method = 'GET',
+        [hashtable] $params,
+        $body,
+        [hashtable] $headers,
+        [string] $etag
+    )
+    if (-not ($session -and $session.endpoint)) {
+        throw 'not connected to Sumo Logic: run new-ContentSession first, or pass -sumo_session'
+    }
+    $h = @{
+        'content-type' = 'application/json'
+        'accept'       = '*/*'
+        'isAdminMode'  = $session.isAdminMode
+    }
+    if ($headers) { foreach ($k in $headers.Keys) { $h[$k] = $headers[$k] } }
+    if ($etag) { $h['If-Match'] = $etag }
+
+    $call = @{ session = $session; path = $path; method = $method; v = 'v1'; headers = $h; returnResponse = $true }
+    if ($params -and $params.Count) { $call['params'] = $params }
+    if ($null -ne $body) { $call['body'] = $body }
+
+    $apiErrors = $null
+    $response = invoke-sumo @call -ErrorAction SilentlyContinue -ErrorVariable apiErrors
+
+    $status = if ($response) { [int]$response.StatusCode } else { 0 }
+    $content = $null
+    if ($response -and $response.Content -is [string] -and $response.Content -match '^\s*[\{\[]') {
+        try { $content = $response.Content | ConvertFrom-Json -Depth 100 -ErrorAction Stop } catch { $content = $null }
+    }
+    $etagValue = $null
+    if ($response -and $response.Headers) {
+        foreach ($k in @($response.Headers.Keys)) {
+            if ($k -ieq 'ETag') { $etagValue = "$(@($response.Headers[$k])[0])"; break }
+        }
+    }
+    $ok = $status -ge 200 -and $status -lt 300
+    $message = $null
+    if (-not $ok) {
+        $message = if ($apiErrors) { $apiErrors[0].Exception.Message } elseif ($status) { "$method $path returned HTTP $status" } else { "$method $path failed: no response" }
+    }
+    [pscustomobject]@{
+        Ok         = $ok
+        StatusCode = $status
+        Content    = $content
+        ETag       = $etagValue
+        Message    = $message
+        Response   = $response
+    }
+}
+
+# private: GET a v1 object and its ETag. Returns @{ Object; ETag } and throws on error.
+# -key is the wrapper property to unwrap, e.g. 'collector' or 'source'.
+function _GetSumoV1WithEtag {
+    param(
+        [SumoAPISession] $session,
+        [Parameter(Mandatory)][string] $path,
+        [Parameter(Mandatory)][string] $key
+    )
+    $r = _InvokeSumoV1 -session $session -path $path
+    if (-not $r.Ok) { throw $r.Message }
+    if (-not $r.ETag) { throw "GET $path did not return an ETag header, which is needed for the update (If-Match)" }
+    return @{ Object = $r.Content.$key; ETag = $r.ETag }
+}
+
+# private: returns the body in the wrapped form the v1 API expects, e.g. { "source": { ... } }.
+# Accepts a wrapped or bare object or hashtable, a JSON string, or -Path to a .json file. The input is
+# deep cloned, so callers' objects are never modified. Arrays are rejected: the API takes one item per call.
+function _ConvertToSumoBody {
+    param(
+        $InputObject,
+        [string] $Path,
+        [Parameter(Mandatory)][ValidateSet('source', 'collector')][string] $Root
+    )
+    if ($Path) {
+        if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { throw "file not found: $Path" }
+        $InputObject = Get-Content -LiteralPath $Path -Raw
+    }
+    if ($null -eq $InputObject) { throw "a $Root body is required (-Body or -Path)" }
+
+    if ($InputObject -is [string]) {
+        try { $obj = ConvertFrom-Json -InputObject $InputObject -Depth 100 -NoEnumerate -ErrorAction Stop }
+        catch { throw "the $Root body is not valid JSON: $($_.Exception.Message)" }
+    }
+    elseif ($InputObject -is [System.Collections.IList]) {
+        $obj = $InputObject
+    }
+    else {
+        $obj = ConvertTo-Json -InputObject $InputObject -Depth 100 | ConvertFrom-Json -Depth 100 -NoEnumerate
+    }
+    if ($obj -is [System.Collections.IList]) {
+        throw "the $Root body is an array. The API takes one $Root per call; pass a single object."
+    }
+
+    $names = @($obj.PSObject.Properties.Name)
+    if ($names -contains "${Root}s") {
+        throw "the $Root body has a '${Root}s' list. The API takes one $Root per call; pass a single '$Root' object."
+    }
+    $inner = if ($names -contains $Root -and $obj.$Root -is [pscustomobject]) { $obj.$Root } else { $obj }
+    return [pscustomobject]@{ $Root = $inner }
+}
+
+# private: pages through a v1 list endpoint with limit/offset until a short page is returned, emitting
+# each item. -key is the property that holds the list, e.g. 'collectors'. Throws on an API error, so
+# callers never act on a silently truncated list.
+function _GetSumoV1Paged {
+    param(
+        [SumoAPISession] $session,
+        [Parameter(Mandatory)][string] $path,
+        [hashtable] $params = @{},
+        [string] $key = 'collectors',
+        [ValidateRange(1, 1000)][int] $pageSize = 1000
+    )
+    $offset = 0
+    $total = 0
+    try {
+        while ($true) {
+            $p = @{} + $params
+            $p['limit'] = $pageSize
+            $p['offset'] = $offset
+            Write-Progress -Id 1 -Activity "GET $path" -Status "$total items so far (offset $offset)"
+            $r = _InvokeSumoV1 -session $session -path $path -params $p
+            if (-not $r.Ok) { throw $r.Message }
+            $items = @($r.Content.$key | Where-Object { $null -ne $_ })
+            $total += $items.Count
+            $items
+            if ($items.Count -lt $pageSize) { break }
+            $offset += $pageSize
+        }
+    }
+    finally {
+        Write-Progress -Id 1 -Activity "GET $path" -Completed
+    }
+}
+
+# private: upgrade task status code to name. Anything not in the map is treated as failed by callers.
+function _UpgradeStatusName {
+    param([int] $code)
+    switch ($code) {
+        0 { 'NotStarted' }
+        1 { 'Pending' }
+        2 { 'Succeeded' }
+        3 { 'Failed' }
+        6 { 'Progressing' }
+        default { "Unknown($code)" }
+    }
+}
+
+# private: '19.541-5' -> [version]'19.541.5' so versions sort numerically. $null if not in that format.
+function _ConvertToCollectorVersion {
+    param([string] $version)
+    if ($version -match '^(\d+)\.(\d+)-(\d+)$') { return [version]"$($Matches[1]).$($Matches[2]).$($Matches[3])" }
+    return $null
+}
+
+# private: the current UTC time. A function so unit tests can mock the clock.
+function _GetSumoUtcNow { [datetime]::UtcNow }
+
+# private: returns a collector object for pipeline input that is either a collector or an id.
+# Returns $null (and the reason in -reason) when an id can't be found.
+function _ResolveCollector {
+    param(
+        [SumoAPISession] $session,
+        $InputObject,
+        [ref] $reason
+    )
+    if ($null -eq $InputObject) { $reason.Value = 'empty input'; return $null }
+    if ($InputObject.PSObject.Properties['id'] -and $InputObject.PSObject.Properties['collectorType']) { return $InputObject }
+    $id = if ($InputObject.PSObject.Properties['id']) { $InputObject.id } else { "$InputObject" }
+    $r = _InvokeSumoV1 -session $session -path "collectors/$id"
+    if ($r.Ok -and $r.Content.collector) { return $r.Content.collector }
+    $reason.Value = $r.Message
+    return $null
+}
+
+# private: why a collector can't have its sources changed by the API, or $null if it can.
+function _GetSourceIneligibleReason {
+    param($collector)
+    switch ("$($collector.collectorType)") {
+        'Hosted' { return $null }
+        'Installable' {
+            if (-not $collector.alive) { return 'collector is offline' }
+            if ("$($collector.sourceSyncMode)" -ne 'UI') {
+                return "collector sources are managed by local JSON configuration (sourceSyncMode: $($collector.sourceSyncMode)), not the API"
+            }
+            return $null
+        }
+        default { return "collector type '$($collector.collectorType)' is not supported" }
+    }
+}
+
+# private: result object for the bulk source functions.
+function _NewSourceResult {
+    param($collector, [string] $sourceName, $sourceId, [string] $status, [string] $message)
+    [pscustomobject]@{
+        CollectorName = $collector.name
+        CollectorId   = $collector.id
+        SourceName    = $sourceName
+        SourceId      = $sourceId
+        Status        = $status
+        Message       = $message
+    }
+}
+
+# private: millisecond pause between calls in bulk loops (rate limiting).
+function _WaitThrottle {
+    param([int] $ms)
+    if ($ms -gt 0) { Start-Sleep -Milliseconds $ms }
+}
+
+# ================================================================ listing and selection
+
 <#
     .DESCRIPTION
-    get /v1/collectors
+    GET /v1/collectors. Without -All, returns one page (default limit 100), as before.
 
     .PARAMETER sumo_session
     Specify a session, defaults to $sumo_session
+
+    .PARAMETER limit
+    Page size, max 1000. Ignored with -All.
+
+    .PARAMETER offset
+    Page offset. Ignored with -All.
+
+    .PARAMETER All
+    Page through and return every collector.
+
+    .PARAMETER Filter
+    API side filter: installed, hosted, dead or alive.
+
+    .EXAMPLE
+    get-collectors -All -Filter installed
 
     .OUTPUTS
     PSCustomObject. returns list
 #>
 function get-collectors {
+    [CmdletBinding()]
     Param(
         [parameter()][SumoAPISession]$sumo_session = $sumo_session,
         [parameter()][string] $v = "v1",
-        [parameter()][string] $limit = 100,
-        [parameter()][string] $offset = 0
-        
+        [parameter()][ValidateRange(1, 1000)][int] $limit = 100,
+        [parameter()][ValidateRange(0, [int]::MaxValue)][int] $offset = 0,
+        [parameter()][switch] $All,
+        [parameter()][ValidateSet('installed', 'hosted', 'dead', 'alive')][string] $Filter
     )
-    return (invoke-sumo -path "collectors" -session $sumo_session -v $v -params @{'limit' = $limit; 'offset' = $offset })
+    $params = @{}
+    if ($Filter) { $params['filter'] = $Filter }
+    if ($All) {
+        return _GetSumoV1Paged -session $sumo_session -path 'collectors' -params $params -key 'collectors'
+    }
+    $params['limit'] = $limit
+    $params['offset'] = $offset
+    return (invoke-sumo -path "collectors" -session $sumo_session -v $v -params $params)
 }
 
 
 <#
     .DESCRIPTION
-    get /collectors/offline
+    GET /v1/collectors/offline: installed collectors that are offline.
 
     .PARAMETER sumo_session
     Specify a session, defaults to $sumo_session
+
+    .PARAMETER AliveBeforeDays
+    Only collectors last seen alive more than this many days ago (1-100). API default 100.
+
+    .PARAMETER limit
+    Page size, max 1000. Ignored with -All.
+
+    .PARAMETER offset
+    Page offset. Ignored with -All.
+
+    .PARAMETER All
+    Page through and return every offline collector.
+
+    .EXAMPLE
+    get-offlineCollectors -All -AliveBeforeDays 30
 
     .OUTPUTS
     PSCustomObject. returns list
 #>
 function get-offlineCollectors {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseSingularNouns', '', Justification = 'existing public name, kept for compatibility')]
+    [CmdletBinding()]
     Param(
         [parameter()][SumoAPISession]$sumo_session = $sumo_session,
-        [parameter()][string] $v = "v1"
-        
+        [parameter()][string] $v = "v1",
+        [parameter()][ValidateRange(1, 100)][int] $AliveBeforeDays,
+        [parameter()][ValidateRange(1, 1000)][int] $limit,
+        [parameter()][ValidateRange(0, [int]::MaxValue)][int] $offset,
+        [parameter()][switch] $All
     )
-    return (invoke-sumo -path "collectors/offline" -session $sumo_session -v $v ).collectors
+    $params = @{}
+    if ($PSBoundParameters.ContainsKey('AliveBeforeDays')) { $params['aliveBeforeDays'] = $AliveBeforeDays }
+    if ($All) {
+        return _GetSumoV1Paged -session $sumo_session -path 'collectors/offline' -params $params -key 'collectors'
+    }
+    if ($PSBoundParameters.ContainsKey('limit')) { $params['limit'] = $limit }
+    if ($PSBoundParameters.ContainsKey('offset')) { $params['offset'] = $offset }
+    $r = _InvokeSumoV1 -session $sumo_session -path 'collectors/offline' -params $params
+    if (-not $r.Ok) { Write-Error -Message $r.Message -ErrorId "SumoApi.$($r.StatusCode)"; return }
+    return @($r.Content.collectors)
 }
 
 <#
@@ -1029,7 +1503,7 @@ function get-collectorById {
         [parameter()][SumoAPISession]$sumo_session = $sumo_session,
         [parameter()][string] $v = "v1",
         [parameter(Mandatory = $true)] $id
-        
+
     )
     return (invoke-sumo -path "collectors/$id" -session $sumo_session -v $v ) #.collector
 }
@@ -1050,13 +1524,923 @@ function get-collectorByName {
         [parameter()][SumoAPISession]$sumo_session = $sumo_session,
         [parameter()][string] $v = "v1",
         [parameter(Mandatory = $true)][string] $Name
-        
+
     )
-    $encodedName = [System.Web.HttpUtility]::UrlEncode($name) 
+    $encodedName = [System.Web.HttpUtility]::UrlEncode($name)
     return (invoke-sumo -path "collectors/name/$encodedName/" -session $sumo_session -v $v )
 }
 
-######################################################### connections.ps1 functions ##############################################################
+<#
+    .DESCRIPTION
+    Filters collectors from the pipeline on the client side. Every parameter given must match (AND),
+    and each collector is output at most once. Name, Category and Version accept -like wildcards.
+
+    .PARAMETER Collector
+    Collector objects, usually from get-collectors -All.
+
+    .PARAMETER Name
+    Collector name, wildcards allowed, e.g. 'prod-*'. Several values match any of them.
+
+    .PARAMETER Category
+    Collector category, wildcards allowed.
+
+    .PARAMETER Version
+    collectorVersion, wildcards allowed, e.g. '19.4*'.
+
+    .PARAMETER Id
+    One or more collector ids.
+
+    .PARAMETER CollectorType
+    Installable or Hosted.
+
+    .PARAMETER Alive
+    $true for online collectors, $false for offline ones.
+
+    .PARAMETER SourceSyncMode
+    UI (cloud managed) or Json (local configuration file).
+
+    .PARAMETER FilterScript
+    Any other test, with the collector as $_, e.g. { $_.osName -like 'Windows*' }
+
+    .EXAMPLE
+    get-collectors -All | Find-Collector -Name 'prod-*' -Alive $true
+
+    .EXAMPLE
+    get-collectors -All | Find-Collector -Id 1234567,1726010
+
+    .OUTPUTS
+    PSCustomObject. The matching collectors, unchanged.
+#>
+function Find-Collector {
+    [CmdletBinding()]
+    param(
+        [Parameter(ValueFromPipeline)][object[]] $Collector,
+        [string[]] $Name,
+        [string[]] $Category,
+        [string[]] $Version,
+        [string[]] $Id,
+        [ValidateSet('Installable', 'Hosted')][string] $CollectorType,
+        [bool] $Alive,
+        [ValidateSet('UI', 'Json')][string] $SourceSyncMode,
+        [scriptblock] $FilterScript
+    )
+    begin {
+        $seen = [System.Collections.Generic.HashSet[string]]::new()
+        $checkAlive = $PSBoundParameters.ContainsKey('Alive')
+        function likeAny($value, [string[]] $patterns) {
+            foreach ($p in $patterns) { if ("$value" -like $p) { return $true } }
+            return $false
+        }
+    }
+    process {
+        foreach ($c in $Collector) {
+            if ($null -eq $c) { continue }
+            if ($Name -and -not (likeAny $c.name $Name)) { continue }
+            if ($Category -and -not (likeAny $c.category $Category)) { continue }
+            if ($Version -and -not (likeAny $c.collectorVersion $Version)) { continue }
+            if ($Id -and "$($c.id)" -notin $Id) { continue }
+            if ($CollectorType -and "$($c.collectorType)" -ne $CollectorType) { continue }
+            if ($checkAlive -and [bool]$c.alive -ne $Alive) { continue }
+            if ($SourceSyncMode -and "$($c.sourceSyncMode)" -ne $SourceSyncMode) { continue }
+            if ($FilterScript -and -not (@($c | Where-Object -FilterScript $FilterScript).Count)) { continue }
+            # all conditions passed; emit each collector once
+            if ($seen.Add("$($c.id)")) { $c }
+        }
+    }
+}
+
+<#
+    .DESCRIPTION
+    Version report for installed collectors (sumo_mgmt.py -listVersions). Uses the collectors from the
+    pipeline, or every installed collector if there is no pipeline input. Hosted collectors are ignored.
+
+    .PARAMETER Collector
+    Collector objects. Default: get-collectors -All -Filter installed.
+
+    .PARAMETER Summary
+    Output one row per version with counts, and whether it is the latest version (Get-CollectorLatestVersion).
+
+    .EXAMPLE
+    Get-CollectorVersionReport | Format-Table
+
+    .EXAMPLE
+    Get-CollectorVersionReport -Summary
+
+    .OUTPUTS
+    PSCustomObject. Name, Id, Version, Category, SourceSyncMode, Alive, LastSeenAlive, OsName.
+    With -Summary: Version, Count, Alive, Offline, IsLatest.
+#>
+function Get-CollectorVersionReport {
+    [CmdletBinding()]
+    param(
+        [Parameter(ValueFromPipeline)][object[]] $Collector,
+        [switch] $Summary,
+        [SumoAPISession] $sumo_session = $sumo_session
+    )
+    begin { $list = [System.Collections.Generic.List[object]]::new() }
+    process { foreach ($c in $Collector) { if ($null -ne $c) { $list.Add($c) } } }
+    end {
+        if (-not $MyInvocation.ExpectingInput -and -not $PSBoundParameters.ContainsKey('Collector')) {
+            $list.AddRange([object[]]@(get-collectors -All -Filter installed -sumo_session $sumo_session))
+        }
+        $rows = foreach ($c in $list) {
+            if ("$($c.collectorType)" -ne 'Installable') { continue }
+            [pscustomobject]@{
+                Name           = $c.name
+                Id             = $c.id
+                Version        = $c.collectorVersion
+                Category       = $c.category
+                SourceSyncMode = $c.sourceSyncMode
+                Alive          = $c.alive
+                LastSeenAlive  = if ($c.lastSeenAlive) { [DateTimeOffset]::FromUnixTimeMilliseconds([long]$c.lastSeenAlive).UtcDateTime } else { $null }
+                OsName         = $c.osName
+            }
+        }
+        if (-not $Summary) { return $rows }
+
+        $latest = Get-CollectorLatestVersion -sumo_session $sumo_session
+        $rows | Group-Object Version | ForEach-Object {
+            [pscustomobject]@{
+                Version  = $_.Name
+                Count    = $_.Count
+                Alive    = @($_.Group | Where-Object Alive).Count
+                Offline  = @($_.Group | Where-Object { -not $_.Alive }).Count
+                IsLatest = $_.Name -eq $latest
+            }
+        } | Sort-Object { _ConvertToCollectorVersion $_.Version } -Descending
+    }
+}
+
+# ================================================================ upgrades
+
+<#
+    .DESCRIPTION
+    GET /v1/collectors/upgrades/targets: versions installed collectors can be upgraded or downgraded to.
+    The API can list a version more than once (one list per release line); the output has each version
+    once, sorted oldest first, with latest = $true if any entry for it is marked latest.
+
+    .EXAMPLE
+    Get-CollectorUpgradeTarget | Where-Object latest
+
+    .OUTPUTS
+    PSCustomObject. version, latest
+#>
+function Get-CollectorUpgradeTarget {
+    [CmdletBinding()]
+    param([SumoAPISession] $sumo_session = $sumo_session)
+    $r = _InvokeSumoV1 -session $sumo_session -path 'collectors/upgrades/targets'
+    if (-not $r.Ok) { throw $r.Message }
+    @($r.Content.targets) | Group-Object version | ForEach-Object {
+        [pscustomobject]@{
+            version = $_.Name
+            latest  = [bool](@($_.Group | Where-Object latest).Count)
+        }
+    } | Sort-Object { _ConvertToCollectorVersion $_.version }, version
+}
+
+<#
+    .DESCRIPTION
+    Returns the latest collector version (the upgrade target marked latest). When more than one version
+    is marked latest (the API can return two release lines), the highest is returned. Throws if none is.
+
+    .EXAMPLE
+    Get-CollectorLatestVersion
+
+    .OUTPUTS
+    String. e.g. 19.541-5
+#>
+function Get-CollectorLatestVersion {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([SumoAPISession] $sumo_session = $sumo_session)
+    $latest = @(Get-CollectorUpgradeTarget -sumo_session $sumo_session | Where-Object latest)
+    if (-not $latest) { throw "the collector upgrade targets API did not mark any version as latest" }
+    return ($latest | Sort-Object { _ConvertToCollectorVersion $_.version } | Select-Object -Last 1).version
+}
+
+<#
+    .DESCRIPTION
+    GET /v1/collectors/upgrades/collectors: installed collectors that can be upgraded (or downgraded) now.
+    The API only returns collectors that are alive, installable and not already upgrading.
+
+    .PARAMETER ToVersion
+    Only collectors that can move to this version. A version, or 'latest'. API default: the latest version.
+
+    .EXAMPLE
+    Get-UpgradableCollector -ToVersion latest
+
+    .OUTPUTS
+    PSCustomObject. collectors
+#>
+function Get-UpgradableCollector {
+    [CmdletBinding()]
+    param(
+        [string] $ToVersion,
+        [SumoAPISession] $sumo_session = $sumo_session
+    )
+    $params = @{}
+    if ($ToVersion) {
+        if ($ToVersion -eq 'latest') { $ToVersion = Get-CollectorLatestVersion -sumo_session $sumo_session }
+        $params['toVersion'] = $ToVersion
+    }
+    _GetSumoV1Paged -session $sumo_session -path 'collectors/upgrades/collectors' -params $params -key 'collectors'
+}
+
+<#
+    .DESCRIPTION
+    POST /v1/collectors/upgrades: starts an upgrade (or downgrade) of one collector. Does not wait.
+    Pipe the output to Get-CollectorUpgradeStatus to check progress, or use Invoke-CollectorUpgrade
+    to upgrade many collectors in batches and wait for them.
+
+    .PARAMETER Id
+    Collector id. Accepts collector objects from the pipeline.
+
+    .PARAMETER ToVersion
+    A version, or 'latest'.
+
+    .EXAMPLE
+    Start-CollectorUpgrade -Id 123 -ToVersion latest | Get-CollectorUpgradeStatus
+
+    .OUTPUTS
+    PSCustomObject. UpgradeId, CollectorId, ToVersion
+#>
+function Start-CollectorUpgrade {
+    [CmdletBinding(SupportsShouldProcess)]
+    param(
+        [Parameter(Mandatory, ValueFromPipelineByPropertyName)][Alias('CollectorId')] $Id,
+        [Parameter(Mandatory)][string] $ToVersion,
+        [SumoAPISession] $sumo_session = $sumo_session
+    )
+    begin {
+        $version = if ($ToVersion -eq 'latest') { Get-CollectorLatestVersion -sumo_session $sumo_session } else { $ToVersion }
+    }
+    process {
+        if (-not $PSCmdlet.ShouldProcess("collector $Id", "upgrade to $version")) { return }
+        $r = _InvokeSumoV1 -session $sumo_session -path 'collectors/upgrades' -method POST -body @{ collectorId = [long]$Id; toVersion = $version }
+        if (-not $r.Ok -or -not $r.Content.id) {
+            Write-Error -Message $(if ($r.Message) { $r.Message } else { "upgrade of collector $Id returned no upgrade id" }) -ErrorId "SumoApi.$($r.StatusCode)" -TargetObject $Id
+            return
+        }
+        [pscustomobject]@{ UpgradeId = $r.Content.id; CollectorId = $Id; ToVersion = $version }
+    }
+}
+
+<#
+    .DESCRIPTION
+    GET /v1/collectors/upgrades/{upgradeId}: the state of an upgrade task, with StatusName added
+    (NotStarted, Pending, Succeeded, Failed, Progressing).
+
+    .PARAMETER UpgradeId
+    Upgrade task id. Accepts Start-CollectorUpgrade output from the pipeline.
+
+    .EXAMPLE
+    Start-CollectorUpgrade -Id 123 -ToVersion latest | Get-CollectorUpgradeStatus
+
+    .OUTPUTS
+    PSCustomObject. id, collectorId, toVersion, requestTime, status, message, StatusName
+#>
+function Get-CollectorUpgradeStatus {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory, ValueFromPipelineByPropertyName)] $UpgradeId,
+        [SumoAPISession] $sumo_session = $sumo_session
+    )
+    process {
+        $r = _InvokeSumoV1 -session $sumo_session -path "collectors/upgrades/$UpgradeId"
+        if (-not $r.Ok -or -not $r.Content.upgrade) {
+            Write-Error -Message $(if ($r.Message) { $r.Message } else { "no upgrade object returned for $UpgradeId" }) -ErrorId "SumoApi.$($r.StatusCode)" -TargetObject $UpgradeId
+            return
+        }
+        $u = $r.Content.upgrade
+        $u | Add-Member -NotePropertyName StatusName -NotePropertyValue (_UpgradeStatusName ([int]$u.status)) -Force -PassThru
+    }
+}
+
+<#
+    .DESCRIPTION
+    Upgrades (or downgrades) installed collectors in batches and waits for each batch to finish
+    (sumo_mgmt.py -upgrade). Outputs one result object per collector.
+
+    Steps: resolves 'latest' once; skips collectors already at the version and collectors the API does not
+    list as upgradable to it; asks for confirmation once for the whole job; then for each batch starts the
+    upgrades and polls them until they finish or -TimeoutMinutes passes. After a batch with any failures it
+    stops (the remaining collectors are reported as Skipped) unless -ContinueOnBatchFailure is set, so a
+    first small batch acts as a canary.
+
+    .PARAMETER Collector
+    Collectors (objects or ids) from the pipeline. Default: every upgradable collector.
+
+    .PARAMETER ToVersion
+    A version such as 19.541-5, or 'latest'.
+
+    .PARAMETER BatchSize
+    Collectors per batch, 1-100. Default 10.
+
+    .PARAMETER PollSeconds
+    Seconds between status checks. Default 10.
+
+    .PARAMETER TimeoutMinutes
+    Maximum wait per batch. Unfinished upgrades are reported as TimedOut. Default 30.
+
+    .PARAMETER ThrottleMs
+    Pause between API calls, to stay under the API rate limit. Default 250.
+
+    .PARAMETER ContinueOnBatchFailure
+    Carry on with the next batch even if a batch had Failed, TimedOut or Unresponsive upgrades.
+
+    .PARAMETER Force
+    Don't ask for confirmation (same as -Confirm:$false).
+
+    .EXAMPLE
+    Invoke-CollectorUpgrade -ToVersion latest -WhatIf
+
+    .EXAMPLE
+    get-collectors -All | Find-Collector -Name 'canary-*' | Invoke-CollectorUpgrade -ToVersion latest -BatchSize 5
+
+    .EXAMPLE
+    Get-UpgradableCollector | Invoke-CollectorUpgrade -ToVersion 19.541-5 -Force | Export-Csv ./upgrade-results.csv
+
+    .OUTPUTS
+    PSCustomObject. Name, Id, FromVersion, ToVersion, UpgradeId, Status, Message, Batch, StartedAt, CompletedAt.
+    Status is Success, Failed, Skipped, NotFound, Unresponsive, TimedOut or WhatIf. Times are UTC.
+#>
+function Invoke-CollectorUpgrade {
+    [CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'High')]
+    param(
+        [Parameter(ValueFromPipeline)][object[]] $Collector,
+        [Parameter(Mandatory)][string] $ToVersion,
+        [ValidateRange(1, 100)][int] $BatchSize = 10,
+        [ValidateRange(1, 3600)][int] $PollSeconds = 10,
+        [ValidateRange(1, 1440)][int] $TimeoutMinutes = 30,
+        [ValidateRange(0, 60000)][int] $ThrottleMs = 250,
+        [switch] $ContinueOnBatchFailure,
+        [switch] $Force,
+        [SumoAPISession] $sumo_session = $sumo_session
+    )
+    begin {
+        if ($Force -and -not $PSBoundParameters.ContainsKey('Confirm')) { $ConfirmPreference = 'None' }
+        $version = if ($ToVersion -eq 'latest') { Get-CollectorLatestVersion -sumo_session $sumo_session } else { $ToVersion }
+        Write-Verbose "target version: $version"
+        $inputList = [System.Collections.Generic.List[object]]::new()
+    }
+    process { foreach ($c in $Collector) { if ($null -ne $c) { $inputList.Add($c) } } }
+    end {
+        $upgradable = @(Get-UpgradableCollector -ToVersion $version -sumo_session $sumo_session)
+        $upgradableById = @{}
+        foreach ($u in $upgradable) { $upgradableById["$($u.id)"] = $u }
+        if (-not $MyInvocation.ExpectingInput -and -not $PSBoundParameters.ContainsKey('Collector')) {
+            $inputList = [System.Collections.Generic.List[object]]::new([object[]]$upgradable)
+        }
+
+        $results = [System.Collections.Generic.List[object]]::new()
+        $todo = [System.Collections.Generic.List[object]]::new()
+        $seen = [System.Collections.Generic.HashSet[string]]::new()
+        foreach ($item in $inputList) {
+            $c = $null
+            $idText = if ($item.PSObject.Properties['id']) { "$($item.id)" } else { "$item" }
+            if ($upgradableById.ContainsKey($idText)) { $c = $upgradableById[$idText] }
+            else { $reason = ''; $c = _ResolveCollector -session $sumo_session -InputObject $item -reason ([ref]$reason) }
+            $result = [pscustomobject]@{
+                Name        = $c.name
+                Id          = if ($c) { $c.id } else { $idText }
+                FromVersion = $c.collectorVersion
+                ToVersion   = $version
+                UpgradeId   = $null
+                Status      = $null
+                Message     = $null
+                Batch       = $null
+                StartedAt   = $null
+                CompletedAt = $null
+            }
+            if (-not $seen.Add("$($result.Id)")) { continue }
+            if (-not $c) { $result.Status = 'NotFound'; $result.Message = $reason }
+            elseif ("$($c.collectorVersion)" -eq $version) { $result.Status = 'Skipped'; $result.Message = "already at version $version" }
+            elseif (-not $upgradableById.ContainsKey("$($c.id)")) {
+                $result.Status = 'Skipped'; $result.Message = "not upgradable to $version (offline, hosted, already upgrading, or not eligible)"
+            }
+            else { $todo.Add($result); continue }
+            $results.Add($result)
+        }
+        # report the skipped ones straight away
+        $results
+
+        if (-not $todo.Count) { Write-Verbose 'no collectors to upgrade'; return }
+        $batchCount = [math]::Ceiling($todo.Count / $BatchSize)
+        if (-not $PSCmdlet.ShouldProcess("$($todo.Count) collector(s)", "Upgrade to $version in $batchCount batch(es) of up to $BatchSize")) {
+            foreach ($t in $todo) {
+                if ($WhatIfPreference) { $t.Status = 'WhatIf'; $t.Message = "would upgrade from $($t.FromVersion) to $version" }
+                else { $t.Status = 'Skipped'; $t.Message = 'not confirmed' }
+                $t
+            }
+            return
+        }
+
+        $stop = $false
+        $terminal = @('Success', 'Failed', 'TimedOut', 'Unresponsive')
+        for ($b = 0; $b -lt $batchCount; $b++) {
+            $batch = @($todo | Select-Object -Skip ($b * $BatchSize) -First $BatchSize)
+            if ($stop) {
+                foreach ($t in $batch) { $t.Status = 'Skipped'; $t.Message = 'not started: an earlier batch had failures (see -ContinueOnBatchFailure)'; $t }
+                continue
+            }
+            $activity = "Upgrading collectors to $version"
+            Write-Progress -Id 2 -Activity $activity -Status "batch $($b + 1) of $batchCount" -PercentComplete ([int](100 * $b / $batchCount))
+
+            foreach ($t in $batch) {
+                $t.Batch = $b + 1
+                $t.StartedAt = _GetSumoUtcNow
+                $r = _InvokeSumoV1 -session $sumo_session -path 'collectors/upgrades' -method POST -body @{ collectorId = [long]$t.Id; toVersion = $version }
+                if ($r.Ok -and $r.Content.id) {
+                    $t.UpgradeId = $r.Content.id
+                    $t.Status = 'InProgress'
+                    Write-Verbose "$(_GetSumoUtcNow) batch $($b + 1): started upgrade $($t.UpgradeId) for $($t.Name) ($($t.Id))"
+                }
+                else {
+                    $t.Status = 'Failed'
+                    $t.Message = if ($r.Message) { $r.Message } else { 'upgrade request returned no upgrade id' }
+                    $t.CompletedAt = _GetSumoUtcNow
+                }
+                _WaitThrottle $ThrottleMs
+            }
+
+            $deadline = (_GetSumoUtcNow).AddMinutes($TimeoutMinutes)
+            $errorCounts = @{}
+            $pending = @($batch | Where-Object Status -eq 'InProgress')
+            while ($pending) {
+                Start-Sleep -Seconds $PollSeconds
+                foreach ($t in $pending) {
+                    $s = _InvokeSumoV1 -session $sumo_session -path "collectors/upgrades/$($t.UpgradeId)"
+                    if (-not $s.Ok -or -not $s.Content.upgrade) {
+                        $errorCounts[$t.UpgradeId] = 1 + [int]$errorCounts[$t.UpgradeId]
+                        Write-Verbose "status check $($errorCounts[$t.UpgradeId]) failed for $($t.Name): $($s.Message)"
+                        if ($errorCounts[$t.UpgradeId] -ge 3) {
+                            $t.Status = 'Unresponsive'
+                            $t.Message = "3 status checks in a row failed; last error: $($s.Message)"
+                            $t.CompletedAt = _GetSumoUtcNow
+                        }
+                    }
+                    else {
+                        $errorCounts[$t.UpgradeId] = 0
+                        $u = $s.Content.upgrade
+                        $code = [int]$u.status
+                        $name = _UpgradeStatusName $code
+                        switch ($code) {
+                            2 { $t.Status = 'Success'; $t.Message = $u.message; $t.CompletedAt = _GetSumoUtcNow }
+                            { $_ -in 0, 1, 6 } { $t.Message = $name }
+                            default {
+                                $t.Status = 'Failed'
+                                $t.Message = (@($name, $u.message) | Where-Object { $_ }) -join ': '
+                                $t.CompletedAt = _GetSumoUtcNow
+                            }
+                        }
+                        Write-Verbose "$(_GetSumoUtcNow) $($t.Name): $name $($u.message)"
+                    }
+                    _WaitThrottle $ThrottleMs
+                }
+                $pending = @($batch | Where-Object Status -eq 'InProgress')
+                $done = @($batch | Where-Object { $_.Status -in $terminal }).Count
+                Write-Progress -Id 3 -ParentId 2 -Activity "batch $($b + 1)" -Status "$done of $($batch.Count) finished" -PercentComplete ([int](100 * $done / $batch.Count))
+                if ($pending -and (_GetSumoUtcNow) -ge $deadline) {
+                    foreach ($t in $pending) {
+                        $t.Status = 'TimedOut'
+                        $t.Message = "not finished after $TimeoutMinutes minute(s); last state: $($t.Message)"
+                        $t.CompletedAt = _GetSumoUtcNow
+                    }
+                    $pending = @()
+                }
+            }
+            Write-Progress -Id 3 -Activity "batch $($b + 1)" -Completed
+            $batch
+
+            if (-not $ContinueOnBatchFailure -and @($batch | Where-Object { $_.Status -in 'Failed', 'TimedOut', 'Unresponsive' }).Count) {
+                if ($b -lt $batchCount - 1) { Write-Warning "batch $($b + 1) had failures; stopping. Use -ContinueOnBatchFailure to carry on." }
+                $stop = $true
+            }
+        }
+        Write-Progress -Id 2 -Activity "Upgrading collectors to $version" -Completed
+    }
+}
+
+# ================================================================ sources on many collectors
+
+<#
+    .DESCRIPTION
+    Lists the sources on each collector from the pipeline (sumo_mgmt.py -getSources), one flat row per source.
+
+    .PARAMETER Collector
+    Collectors (objects or ids) from the pipeline.
+
+    .PARAMETER IncludeDefinition
+    Add the full source object as a Definition property.
+
+    .PARAMETER ThrottleMs
+    Pause between collectors. Default 250.
+
+    .EXAMPLE
+    get-collectors -All | Find-Collector -Name 'web-*' | Get-CollectorSource | Format-Table
+
+    .OUTPUTS
+    PSCustomObject. CollectorId, CollectorName, SourceId, Name, SourceType, Category, Alive (and Definition)
+#>
+function Get-CollectorSource {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory, ValueFromPipeline)][object[]] $Collector,
+        [switch] $IncludeDefinition,
+        [ValidateRange(0, 60000)][int] $ThrottleMs = 250,
+        [SumoAPISession] $sumo_session = $sumo_session
+    )
+    begin { $first = $true }
+    process {
+        foreach ($item in $Collector) {
+            if (-not $first) { _WaitThrottle $ThrottleMs }
+            $first = $false
+            $reason = ''
+            $c = _ResolveCollector -session $sumo_session -InputObject $item -reason ([ref]$reason)
+            if (-not $c) { Write-Error -Message "collector $item not found: $reason" -TargetObject $item; continue }
+            $r = _InvokeSumoV1 -session $sumo_session -path "collectors/$($c.id)/sources"
+            if (-not $r.Ok) { Write-Error -Message $r.Message -ErrorId "SumoApi.$($r.StatusCode)" -TargetObject $c; continue }
+            foreach ($s in @($r.Content.sources)) {
+                if ($null -eq $s) { continue }
+                $row = [ordered]@{
+                    CollectorId   = $c.id
+                    CollectorName = $c.name
+                    SourceId      = $s.id
+                    Name          = $s.name
+                    SourceType    = $s.sourceType
+                    Category      = $s.category
+                    Alive         = $s.alive
+                }
+                if ($IncludeDefinition) { $row['Definition'] = $s }
+                [pscustomobject]$row
+            }
+        }
+    }
+}
+
+<#
+    .DESCRIPTION
+    Adds one source to each collector from the pipeline (sumo_mgmt.py -addSource). Outputs one result per collector.
+
+    Only collectors whose sources the API can change are used: hosted collectors, and installed collectors
+    that are alive with sourceSyncMode UI (cloud managed). Others are reported as Skipped with the reason.
+    A collector that already has a source with the same name is Skipped unless -AllowDuplicateName is set.
+
+    .PARAMETER Collector
+    Collectors (objects or ids) from the pipeline.
+
+    .PARAMETER Body
+    The source: an object, hashtable or JSON string, wrapped ({ "source": {...} }) or bare.
+
+    .PARAMETER Path
+    A .json file with the source.
+
+    .PARAMETER AllowDuplicateName
+    Add the source even if the collector already has a source with that name.
+
+    .PARAMETER ThrottleMs
+    Pause between API calls. Default 250.
+
+    .PARAMETER Force
+    Don't ask for confirmation.
+
+    .EXAMPLE
+    get-collectors -All | Find-Collector -Name 'web-*' | Add-SourceToCollector -Path ./library/source-hostmetrics.json -WhatIf
+
+    .OUTPUTS
+    PSCustomObject. CollectorName, CollectorId, SourceName, SourceId, Status, Message
+#>
+function Add-SourceToCollector {
+    [CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'High', DefaultParameterSetName = 'Path')]
+    param(
+        [Parameter(Mandatory, ValueFromPipeline)][object[]] $Collector,
+        [Parameter(Mandatory, ParameterSetName = 'Body')] $Body,
+        [Parameter(Mandatory, ParameterSetName = 'Path')][string] $Path,
+        [switch] $AllowDuplicateName,
+        [ValidateRange(0, 60000)][int] $ThrottleMs = 250,
+        [switch] $Force,
+        [SumoAPISession] $sumo_session = $sumo_session
+    )
+    begin {
+        if ($Force -and -not $PSBoundParameters.ContainsKey('Confirm')) { $ConfirmPreference = 'None' }
+        $wrapped = _ConvertToSumoBody -InputObject $Body -Path $Path -Root source
+        $sourceName = "$($wrapped.source.name)"
+        if (-not $sourceName) { throw 'the source body has no name' }
+    }
+    process {
+        foreach ($item in $Collector) {
+            $reason = ''
+            $c = _ResolveCollector -session $sumo_session -InputObject $item -reason ([ref]$reason)
+            if (-not $c) { _NewSourceResult ([pscustomobject]@{ id = "$item" }) $sourceName $null 'NotFound' $reason; continue }
+            $why = _GetSourceIneligibleReason $c
+            if ($why) { _NewSourceResult $c $sourceName $null 'Skipped' $why; continue }
+
+            if (-not $AllowDuplicateName) {
+                $existing = _InvokeSumoV1 -session $sumo_session -path "collectors/$($c.id)/sources"
+                _WaitThrottle $ThrottleMs
+                if (-not $existing.Ok) { _NewSourceResult $c $sourceName $null 'Failed' $existing.Message; continue }
+                $dup = @($existing.Content.sources | Where-Object { $_.name -eq $sourceName }) | Select-Object -First 1
+                if ($dup) { _NewSourceResult $c $sourceName $dup.id 'Skipped' 'exists: the collector already has a source with this name'; continue }
+            }
+
+            if (-not $PSCmdlet.ShouldProcess("collector $($c.name) ($($c.id))", "add source '$sourceName'")) {
+                _NewSourceResult $c $sourceName $null $(if ($WhatIfPreference) { 'WhatIf' } else { 'Skipped' }) $(if ($WhatIfPreference) { 'would add source' } else { 'not confirmed' })
+                continue
+            }
+            $r = _InvokeSumoV1 -session $sumo_session -path "collectors/$($c.id)/sources" -method POST -body $wrapped
+            _WaitThrottle $ThrottleMs
+            if ($r.Ok) { _NewSourceResult $c $sourceName $r.Content.source.id 'Success' 'added' }
+            else { _NewSourceResult $c $sourceName $null 'Failed' $r.Message }
+        }
+    }
+}
+
+<#
+    .DESCRIPTION
+    Replaces the source(s) called -SourceName on each collector from the pipeline with the given definition
+    (sumo_mgmt.py -updateSource). For each match it gets the source's ETag and sends a PUT with If-Match and
+    the existing source id. Outputs one result per updated source, NotFound for collectors with no match,
+    and Skipped for collectors whose sources the API can't change (see Add-SourceToCollector).
+
+    .PARAMETER Collector
+    Collectors (objects or ids) from the pipeline.
+
+    .PARAMETER SourceName
+    Name of the source to replace.
+
+    .PARAMETER Match
+    Exact (default) or Wildcard (-like, e.g. 'Host_*').
+
+    .PARAMETER Body
+    The new source definition: an object, hashtable or JSON string, wrapped or bare.
+
+    .PARAMETER Path
+    A .json file with the new source definition.
+
+    .PARAMETER ThrottleMs
+    Pause between API calls. Default 250.
+
+    .PARAMETER Force
+    Don't ask for confirmation.
+
+    .EXAMPLE
+    get-collectors -All | Find-Collector -Name 'web-*' | Update-SourceOnCollector -SourceName 'Host_Metrics' -Path ./library/source-hostmetrics.json
+
+    .OUTPUTS
+    PSCustomObject. CollectorName, CollectorId, SourceName, SourceId, Status, Message
+#>
+function Update-SourceOnCollector {
+    [CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'High', DefaultParameterSetName = 'Path')]
+    param(
+        [Parameter(Mandatory, ValueFromPipeline)][object[]] $Collector,
+        [Parameter(Mandatory)][string] $SourceName,
+        [ValidateSet('Exact', 'Wildcard')][string] $Match = 'Exact',
+        [Parameter(Mandatory, ParameterSetName = 'Body')] $Body,
+        [Parameter(Mandatory, ParameterSetName = 'Path')][string] $Path,
+        [ValidateRange(0, 60000)][int] $ThrottleMs = 250,
+        [switch] $Force,
+        [SumoAPISession] $sumo_session = $sumo_session
+    )
+    begin {
+        if ($Force -and -not $PSBoundParameters.ContainsKey('Confirm')) { $ConfirmPreference = 'None' }
+        $wrapped = _ConvertToSumoBody -InputObject $Body -Path $Path -Root source
+    }
+    process {
+        foreach ($item in $Collector) {
+            $reason = ''
+            $c = _ResolveCollector -session $sumo_session -InputObject $item -reason ([ref]$reason)
+            if (-not $c) { _NewSourceResult ([pscustomobject]@{ id = "$item" }) $SourceName $null 'NotFound' $reason; continue }
+            $why = _GetSourceIneligibleReason $c
+            if ($why) { _NewSourceResult $c $SourceName $null 'Skipped' $why; continue }
+
+            $list = _InvokeSumoV1 -session $sumo_session -path "collectors/$($c.id)/sources"
+            _WaitThrottle $ThrottleMs
+            if (-not $list.Ok) { _NewSourceResult $c $SourceName $null 'Failed' $list.Message; continue }
+            $matched = @($list.Content.sources | Where-Object {
+                    if ($Match -eq 'Wildcard') { $_.name -like $SourceName } else { $_.name -eq $SourceName }
+                })
+            if (-not $matched) { _NewSourceResult $c $SourceName $null 'NotFound' "no source named '$SourceName'"; continue }
+
+            foreach ($s in $matched) {
+                if (-not $PSCmdlet.ShouldProcess("source $($s.name) ($($s.id)) on collector $($c.name)", 'replace source definition')) {
+                    _NewSourceResult $c $s.name $s.id $(if ($WhatIfPreference) { 'WhatIf' } else { 'Skipped' }) $(if ($WhatIfPreference) { 'would update source' } else { 'not confirmed' })
+                    continue
+                }
+                $g = _InvokeSumoV1 -session $sumo_session -path "collectors/$($c.id)/sources/$($s.id)"
+                _WaitThrottle $ThrottleMs
+                if (-not $g.Ok -or -not $g.ETag) {
+                    _NewSourceResult $c $s.name $s.id 'Failed' $(if ($g.Message) { $g.Message } else { 'no ETag returned' }); continue
+                }
+                $newBody = ConvertTo-Json -InputObject $wrapped -Depth 100 | ConvertFrom-Json -Depth 100
+                $newBody.source | Add-Member -NotePropertyName id -NotePropertyValue $s.id -Force
+                $r = _InvokeSumoV1 -session $sumo_session -path "collectors/$($c.id)/sources/$($s.id)" -method PUT -body $newBody -etag $g.ETag
+                _WaitThrottle $ThrottleMs
+                if ($r.Ok) { _NewSourceResult $c $s.name $s.id 'Success' 'updated' }
+                else { _NewSourceResult $c $s.name $s.id 'Failed' $r.Message }
+            }
+        }
+    }
+}
+
+# ================================================================ collector CRUD
+
+<#
+    .DESCRIPTION
+    PUT /v1/collectors/{id}: updates a collector. Gets the current ETag first and sends it as If-Match,
+    so the update fails (HTTP 412) if the collector changed in the meantime.
+
+    .PARAMETER Id
+    Collector id.
+
+    .PARAMETER Body
+    The collector: object, hashtable or JSON string, wrapped ({ "collector": {...} }) or bare. Usually a
+    collector from get-collectorById with properties changed.
+
+    .PARAMETER Path
+    A .json file with the collector.
+
+    .EXAMPLE
+    $c = get-collectorById -id 123; $c.category = 'prod/web'; Set-Collector -Id 123 -Body $c
+
+    .OUTPUTS
+    PSCustomObject. the updated collector
+#>
+function Set-Collector {
+    [CmdletBinding(SupportsShouldProcess, DefaultParameterSetName = 'Body')]
+    param(
+        [Parameter(Mandatory)] $Id,
+        [Parameter(Mandatory, ParameterSetName = 'Body')] $Body,
+        [Parameter(Mandatory, ParameterSetName = 'Path')][string] $Path,
+        [SumoAPISession] $sumo_session = $sumo_session
+    )
+    $wrapped = _ConvertToSumoBody -InputObject $Body -Path $Path -Root collector
+    $wrapped.collector | Add-Member -NotePropertyName id -NotePropertyValue $Id -Force
+    if (-not $PSCmdlet.ShouldProcess("collector $Id", 'update')) { return }
+    $current = _GetSumoV1WithEtag -session $sumo_session -path "collectors/$Id" -key collector
+    $r = _InvokeSumoV1 -session $sumo_session -path "collectors/$Id" -method PUT -body $wrapped -etag $current.ETag
+    if (-not $r.Ok) { Write-Error -Message $r.Message -ErrorId "SumoApi.$($r.StatusCode)" -TargetObject $Id; return }
+    return $r.Content.collector
+}
+
+<#
+    .DESCRIPTION
+    DELETE /v1/collectors/{id}. Accepts collector objects from the pipeline and outputs one result per collector.
+
+    .PARAMETER Id
+    Collector id.
+
+    .PARAMETER Name
+    Optional, shown in the confirmation prompt and the result. Bound from piped collectors.
+
+    .PARAMETER ThrottleMs
+    Pause between deletes. Default 250.
+
+    .PARAMETER Force
+    Don't ask for confirmation.
+
+    .EXAMPLE
+    Remove-Collector -Id 123
+
+    .EXAMPLE
+    get-offlineCollectors -All -AliveBeforeDays 30 | Find-Collector -Name 'tmp-*' | Remove-Collector
+
+    .OUTPUTS
+    PSCustomObject. Name, Id, Status, Message
+#>
+function Remove-Collector {
+    [CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'High')]
+    param(
+        [Parameter(Mandatory, ValueFromPipelineByPropertyName)][Alias('CollectorId')] $Id,
+        [Parameter(ValueFromPipelineByPropertyName)][string] $Name,
+        [ValidateRange(0, 60000)][int] $ThrottleMs = 250,
+        [switch] $Force,
+        [SumoAPISession] $sumo_session = $sumo_session
+    )
+    begin {
+        if ($Force -and -not $PSBoundParameters.ContainsKey('Confirm')) { $ConfirmPreference = 'None' }
+        $first = $true
+    }
+    process {
+        $label = if ($Name) { "collector $Name ($Id)" } else { "collector $Id" }
+        if (-not $PSCmdlet.ShouldProcess($label, 'delete')) {
+            [pscustomobject]@{ Name = $Name; Id = $Id; Status = $(if ($WhatIfPreference) { 'WhatIf' } else { 'Skipped' }); Message = $(if ($WhatIfPreference) { 'would delete' } else { 'not confirmed' }) }
+            return
+        }
+        if (-not $first) { _WaitThrottle $ThrottleMs }
+        $first = $false
+        $r = _InvokeSumoV1 -session $sumo_session -path "collectors/$Id" -method DELETE
+        [pscustomobject]@{
+            Name    = $Name
+            Id      = $Id
+            Status  = if ($r.Ok) { 'Success' } elseif ($r.StatusCode -eq 404) { 'NotFound' } else { 'Failed' }
+            Message = if ($r.Ok) { 'deleted' } else { $r.Message }
+        }
+    }
+}
+
+<#
+    .DESCRIPTION
+    DELETE /v1/collectors/offline: deletes EVERY installed collector that has been offline for more than
+    -AliveBeforeDays days (sumo_mgmt.py -deleteOfflineCollectors). This is account wide; it can't be
+    narrowed by name or any other filter. To delete only some offline collectors use:
+    get-offlineCollectors -All -AliveBeforeDays 30 | Find-Collector -Name 'tmp-*' | Remove-Collector
+
+    The matching collectors are listed first; the confirmation prompt shows how many there are. The API
+    deletes whatever matches when the DELETE runs, which can differ slightly from the list.
+
+    .PARAMETER AliveBeforeDays
+    1-100.
+
+    .PARAMETER Force
+    Don't ask for confirmation.
+
+    .EXAMPLE
+    Remove-OfflineCollectors -AliveBeforeDays 30 -WhatIf
+
+    .OUTPUTS
+    PSCustomObject. Name, Id, LastSeenAlive, Status, Message for each collector that was listed.
+#>
+function Remove-OfflineCollectors {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseSingularNouns', '', Justification = 'deletes a set of collectors in one API call; matches get-offlineCollectors')]
+    [CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'High')]
+    param(
+        [Parameter(Mandatory)][ValidateRange(1, 100)][int] $AliveBeforeDays,
+        [switch] $Force,
+        [SumoAPISession] $sumo_session = $sumo_session
+    )
+    if ($Force -and -not $PSBoundParameters.ContainsKey('Confirm')) { $ConfirmPreference = 'None' }
+    $offline = @(get-offlineCollectors -All -AliveBeforeDays $AliveBeforeDays -sumo_session $sumo_session)
+    foreach ($c in $offline) { Write-Verbose "offline more than $AliveBeforeDays days: $($c.name) ($($c.id))" }
+    if (-not $offline) { Write-Verbose "no collectors offline for more than $AliveBeforeDays days"; return }
+
+    $toResult = {
+        param($c, $status, $message)
+        [pscustomobject]@{
+            Name          = $c.name
+            Id            = $c.id
+            LastSeenAlive = if ($c.lastSeenAlive) { [DateTimeOffset]::FromUnixTimeMilliseconds([long]$c.lastSeenAlive).UtcDateTime } else { $null }
+            Status        = $status
+            Message       = $message
+        }
+    }
+    if (-not $PSCmdlet.ShouldProcess("$($offline.Count) collector(s) offline for more than $AliveBeforeDays days (whole account)", 'delete')) {
+        foreach ($c in $offline) { & $toResult $c $(if ($WhatIfPreference) { 'WhatIf' } else { 'Skipped' }) $(if ($WhatIfPreference) { 'would delete' } else { 'not confirmed' }) }
+        return
+    }
+    $r = _InvokeSumoV1 -session $sumo_session -path 'collectors/offline' -method DELETE -params @{ aliveBeforeDays = $AliveBeforeDays }
+    foreach ($c in $offline) { & $toResult $c $(if ($r.Ok) { 'Success' } else { 'Failed' }) $(if ($r.Ok) { 'deleted' } else { $r.Message }) }
+}
+
+<#
+    .DESCRIPTION
+    POST /v1/collectors: creates a hosted collector.
+
+    .PARAMETER Name
+    Collector name. Ignored if -Body or -Path is given.
+
+    .PARAMETER Category
+    Optional default source category.
+
+    .PARAMETER Description
+    Optional description.
+
+    .PARAMETER Body
+    A full collector definition (object, hashtable or JSON), wrapped or bare.
+
+    .PARAMETER Path
+    A .json file with the collector definition.
+
+    .EXAMPLE
+    New-HostedCollector -Name 'my-hosted' -Category 'prod/app'
+
+    .OUTPUTS
+    PSCustomObject. the new collector
+#>
+function New-HostedCollector {
+    [CmdletBinding(SupportsShouldProcess, DefaultParameterSetName = 'Name')]
+    param(
+        [Parameter(Mandatory, ParameterSetName = 'Name')][string] $Name,
+        [Parameter(ParameterSetName = 'Name')][string] $Category,
+        [Parameter(ParameterSetName = 'Name')][string] $Description,
+        [Parameter(Mandatory, ParameterSetName = 'Body')] $Body,
+        [Parameter(Mandatory, ParameterSetName = 'Path')][string] $Path,
+        [SumoAPISession] $sumo_session = $sumo_session
+    )
+    if ($PSCmdlet.ParameterSetName -eq 'Name') {
+        $Body = @{ name = $Name }
+        if ($Category) { $Body['category'] = $Category }
+        if ($Description) { $Body['description'] = $Description }
+    }
+    $wrapped = _ConvertToSumoBody -InputObject $Body -Path $Path -Root collector
+    $wrapped.collector | Add-Member -NotePropertyName collectorType -NotePropertyValue 'Hosted' -Force
+    if (-not $PSCmdlet.ShouldProcess("hosted collector $($wrapped.collector.name)", 'create')) { return }
+    $r = _InvokeSumoV1 -session $sumo_session -path 'collectors' -method POST -body $wrapped
+    if (-not $r.Ok) { Write-Error -Message $r.Message -ErrorId "SumoApi.$($r.StatusCode)"; return }
+    return $r.Content.collector
+}
+#endregion collectors.ps1
+
+#region connections.ps1
 # auto generated by srcgen connections 11/17/2020 2:22:04 PM 
 
 
@@ -1205,10 +2589,9 @@ function Get-Connections {
      )
      return (invoke-sumo -path "connections/$id" -method PUT -session $sumo_session -v 'v1' -body $body )
  }
- 
- 
+#endregion connections.ps1
 
-######################################################### content.ps1 functions ##############################################################
+#region content.ps1
 
 <#
     .DESCRIPTION
@@ -1384,8 +2767,8 @@ function get-ExportContent {
         Write-Verbose "polling id: $id $($job['jobId']). try: $tries of $max_tries"
         $job_state = get-ContentExportJobStatus -job $job['jobId'] -id $id -sumo_session $sumo_session
         Write-Verbose  ($job_state.status)
-        if ($job_state.status -eq 'Success') {
-            
+        # stop on any terminal state, not only Success, so a failed job is reported straight away
+        if ($job_state.status -in @('Success', 'Failed')) {
             break
         }
         else {
@@ -1396,7 +2779,7 @@ function get-ExportContent {
     if ($job_state.status -eq 'Success') {
         $result = get-ContentExportJobResult -job $job['jobId'] -id $id -sumo_session $sumo_session
     }
-    else { Write-Error 'Job failed or timed out'; }
+    else { Write-Error (_GetSumoJobFailureMessage -what "content export job $($job['jobId']) for content $id" -jobState $job_state -tries $tries) }
     return  $result
 }
 
@@ -1602,11 +2985,9 @@ function Set-ContentFoldersById {
      )
      return (invoke-sumo -path "content/folders/$id" -method PUT -session $sumo_session -v 'v2' -body $body )
  }
- 
+#endregion content.ps1
 
- 
-
-######################################################### dashboards.ps1 functions ##############################################################
+#region dashboards.ps1
 
 
 <#
@@ -2017,6 +3398,9 @@ function Export-DashboardReport {
                 write-verbose "job: $jobid $($job_state.status) after $($tries * $pollSeconds) seconds."
                 break
             }
+            elseif ($job_state.status -eq 'Failed') {
+                break
+            }
             else {
                 Start-Sleep -Seconds $pollSeconds
             }
@@ -2028,7 +3412,7 @@ function Export-DashboardReport {
     }   
     Write-Verbose "job poll completed: status: $($job_state.status) jobId: $jobid"
     if ($job_state.status -ne 'Success') {
-        Write-Error "Job failed or timed out for job: $jobid `n $($job_state | out-string) after $($tries * $pollSeconds) seconds." -ErrorAction Stop; 
+        Write-Error "$(_GetSumoJobFailureMessage -what "dashboard report job $jobid" -jobState $job_state -tries $tries)`n$($job_state | out-string)" -ErrorAction Stop; 
         return 
     }
     else {
@@ -2036,14 +3420,17 @@ function Export-DashboardReport {
     }
     
     $export_result = Get-DashboardReportJobsResultById -jobid $jobid -sumo_session $sumo_session -format $exportFormat
-    $export_result.http_status | Should -Be 200
+    if ($export_result.http_status -ne 200) {
+        Write-Error "dashboard report job $jobid result download returned HTTP $($export_result.http_status)"
+    }
     write-verbose "exported: $($export_result.filepath)"
 
     return $export_result
     
 }
+#endregion dashboards.ps1
 
-######################################################### fieldextrationrules.ps1 functions ##############################################################
+#region fieldextrationrules.ps1
 # auto generated by srcgen extractionRules 11/17/2020 2:22:05 PM 
 
 
@@ -2182,10 +3569,9 @@ function Get-ExtractionRules {
      )
      return (invoke-sumo -path "extractionRules/$id" -method PUT -session $sumo_session -v 'v1' -body $body )
  }
- 
- 
+#endregion fieldextrationrules.ps1
 
-######################################################### fields.ps1 functions ##############################################################
+#region fields.ps1
 # auto generated by srcgen fields 11/16/2020 5:28:46 PM 
 
 
@@ -2416,10 +3802,9 @@ function Get-Fields {
      )
      return (invoke-sumo -path "fields/$id/enable" -method PUT -session $sumo_session -v 'v1' -body ($body | ConvertTo-Json -depth 10) )
  }
- 
- 
+#endregion fields.ps1
 
-######################################################### folders.ps1 functions ##############################################################
+#region folders.ps1
 <#
     .DESCRIPTION
     get /v2/content/folders/{id}
@@ -2625,8 +4010,8 @@ function get-folderGlobalContent {
         Write-Verbose "polling $jobid try: $tries of $max_tries"
         $job_state = get-folderJobStatus -job $jobid  -type $type -sumo_session $sumo_session
         Write-Verbose  ($job_state.status)
-        if ($job_state.status -eq 'Success') {
-                
+        # stop on any terminal state, not only Success, so a failed job is reported straight away
+        if ($job_state.status -in @('Success', 'Failed')) {
             break
         }
         else {
@@ -2637,7 +4022,7 @@ function get-folderGlobalContent {
     if ($job_state.status -eq 'Success') {
         $result = get-folderJobResult -job $jobid  -type $type  -sumo_session $sumo_session
     }
-    else { Write-Error 'Job failed or timed out'; return $false }
+    else { Write-Error (_GetSumoJobFailureMessage -what "$type folder job $jobid" -jobState $job_state -tries $tries); return $false }
     Write-Verbose ($result | convertto-json -depth 10)
     if ($type -eq 'global') { return $result } else { return $result }
 }
@@ -2679,8 +4064,9 @@ function new-folder {
     return invoke-sumo -path "content/folders" -method 'POST' -session $sumo_session -Body $body 
 
 }
+#endregion folders.ps1
 
-######################################################### healthevents.ps1 functions ##############################################################
+#region healthevents.ps1
 # auto generated by srcgen healthEvents 11/17/2020 2:22:05 PM 
 # modified nov 20 with custom code for query strings.
 
@@ -2762,10 +4148,9 @@ function Get-HealthEventResources {
 
     return (invoke-sumo -path "healthEvents/resources" -method POST -session $sumo_session -v 'v1' -body $body -params $params)
 }
- 
- 
+#endregion healthevents.ps1
 
-######################################################### hierarchies.ps1 functions ##############################################################
+#region hierarchies.ps1
 # entities/hierarchies API
 
 <#
@@ -2840,10 +4225,9 @@ function Get-hierarchyById {
     )
     return (invoke-sumo -path "entities/hierarchies/$id" -method GET -session $sumo_session -v 'v1')
 }
- 
- 
+#endregion hierarchies.ps1
 
-######################################################### ingestbudgets.ps1 functions ##############################################################
+#region ingestbudgets.ps1
 # auto generated by srcgen ingestBudgets 11/20/2020 9:17:49 AM 
 # custom code added for query strings nov 20
 
@@ -3254,10 +4638,9 @@ function Reset-IngestBudgetv2UsageResetById {
     )
     return (invoke-sumo -path "ingestBudgets/$id/usage/reset" -method POST -session $sumo_session -v 'v2'  )
 }
- 
- 
+#endregion ingestbudgets.ps1
 
-######################################################### logssearchestimatedusage.ps1 functions ##############################################################
+#region logssearchestimatedusage.ps1
 
 function Get-LogSearchesEstimatedUsage {
 
@@ -3267,10 +4650,9 @@ function Get-LogSearchesEstimatedUsage {
      )
      return (invoke-sumo -path "logSearches/estimatedUsage" -method POST -session $sumo_session -v 'v1' -body $body )
  }
- 
- 
+#endregion logssearchestimatedusage.ps1
 
-######################################################### lookuptables.ps1 functions ##############################################################
+#region lookuptables.ps1
 # auto generated by srcgen lookupTables 11/20/2020 9:17:48 AM 
 # much custom coding in here too
 
@@ -3592,10 +4974,9 @@ function Set-LookupTableFromCsv {
 
     return (invoke-sumo -path "lookupTables/$id/upload" -method POST -session $sumo_session -v 'v1' -body $multipartContent['multipartBody'] -params $params -headers $customheaders)
 }
- 
- 
+#endregion lookuptables.ps1
 
-######################################################### metricalertmonitors.ps1 functions ##############################################################
+#region metricalertmonitors.ps1
 # auto generated by srcgen metricsAlertMonitors 11/20/2020 9:17:48 AM 
 # WARNING this code is auto generated and not tested yet.
 
@@ -3774,10 +5155,9 @@ function Get-MetricsAlertMonitors {
      )
      return (invoke-sumo -path "metricsAlertMonitors/$id/unmute" -method POST -session $sumo_session -v 'v1' -body $body )
  }
- 
- 
+#endregion metricalertmonitors.ps1
 
-######################################################### metricsearch.ps1 functions ##############################################################
+#region metricsearch.ps1
 # auto generated by srcgen metricsSearches 11/20/2020 9:17:48 AM 
 
 
@@ -3880,10 +5260,9 @@ function New-MetricsSearch {
      )
      return (invoke-sumo -path "metricsSearches/$id" -method PUT -session $sumo_session -v 'v1' -body $body )
  }
- 
- 
+#endregion metricsearch.ps1
 
-######################################################### monitors.ps1 functions ##############################################################
+#region monitors.ps1
 # auto generated by srcgen monitors 11/20/2020 9:17:48 AM 
 # signifigant custom non apigen in this file!
 
@@ -4264,10 +5643,245 @@ function New-MetricsSearch {
      )
      return (invoke-sumo -path "monitors/$parentId/import" -method POST -session $sumo_session -v 'v1' -body $body )
  }
- 
- 
+#endregion monitors.ps1
 
-######################################################### partitions.ps1 functions ##############################################################
+#region oauth.ps1
+# OAuth Management (Beta) cmdlets
+# NOTE: These are Beta APIs - paths and schemas may change.
+# Assumed base path: /v1/oauthScopes, /v1/oauthClients, /v1/oauthConsents
+
+
+<#
+    .DESCRIPTION
+    /v1/oauthScopes,get - List available OAuth scopes (Beta)
+
+    .PARAMETER sumo_session
+    Specify a session, defaults to $sumo_session
+
+    .OUTPUTS
+    PSCustomObject.
+#>
+function Get-OAuthScopes {
+    Param(
+        [parameter()][SumoAPISession]$sumo_session = $sumo_session
+    )
+    return (invoke-sumo -path "oauthScopes" -method GET -session $sumo_session -v 'v1')
+}
+
+
+<#
+    .DESCRIPTION
+    /v1/oauthClients,get - List OAuth clients (Beta)
+
+    .PARAMETER sumo_session
+    Specify a session, defaults to $sumo_session
+
+    .PARAMETER limit
+    Max number of results to return. Defaults to 100.
+
+    .PARAMETER token
+    Continuation token for paginating through results.
+
+    .OUTPUTS
+    PSCustomObject.
+#>
+function Get-OAuthClients {
+    Param(
+        [parameter()][SumoAPISession]$sumo_session = $sumo_session,
+        [parameter()][int]$limit = 100,
+        [parameter()][string]$token
+    )
+    $params = @{'limit' = $limit }
+    if ($token) { $params['token'] = $token }
+    return (invoke-sumo -path "oauthClients" -method GET -session $sumo_session -v 'v1' -params $params)
+}
+
+
+<#
+    .DESCRIPTION
+    /v1/oauthClients/{clientId},get - Get an OAuth client by ID (Beta)
+
+    .PARAMETER sumo_session
+    Specify a session, defaults to $sumo_session
+
+    .PARAMETER id
+    The OAuth client ID.
+
+    .OUTPUTS
+    PSCustomObject.
+#>
+function Get-OAuthClientById {
+    Param(
+        [parameter()][SumoAPISession]$sumo_session = $sumo_session,
+        [parameter(mandatory = $True)]$id
+    )
+    return (invoke-sumo -path "oauthClients/$id" -method GET -session $sumo_session -v 'v1')
+}
+
+
+<#
+    .DESCRIPTION
+    /v1/oauthClients,post - Create an OAuth client (Beta)
+
+    .PARAMETER sumo_session
+    Specify a session, defaults to $sumo_session
+
+    .PARAMETER body
+    PSCustomObject body for post. Expected fields:
+      name        (string, required) - Display name of the OAuth client.
+      description (string)           - Description of the OAuth client.
+      redirectUris (string[])        - Allowed redirect URIs.
+      oauthScopes  (string[])        - List of OAuth scope identifiers to grant.
+
+    .OUTPUTS
+    PSCustomObject.
+#>
+function New-OAuthClient {
+    Param(
+        [parameter()][SumoAPISession]$sumo_session = $sumo_session,
+        [parameter(mandatory = $True)]$body
+    )
+    return (invoke-sumo -path "oauthClients" -method POST -session $sumo_session -v 'v1' -body $body)
+}
+
+
+<#
+    .DESCRIPTION
+    /v1/oauthClients/{clientId},put - Update an OAuth client (Beta)
+
+    .PARAMETER sumo_session
+    Specify a session, defaults to $sumo_session
+
+    .PARAMETER id
+    The OAuth client ID.
+
+    .PARAMETER body
+    PSCustomObject body for put. Expected fields:
+      name         (string)   - Display name of the OAuth client.
+      description  (string)   - Description of the OAuth client.
+      redirectUris (string[]) - Allowed redirect URIs.
+      oauthScopes  (string[]) - List of OAuth scope identifiers to grant.
+
+    .OUTPUTS
+    PSCustomObject.
+#>
+function Set-OAuthClientById {
+    Param(
+        [parameter()][SumoAPISession]$sumo_session = $sumo_session,
+        [parameter(mandatory = $True)]$id,
+        [parameter(mandatory = $True)]$body
+    )
+    return (invoke-sumo -path "oauthClients/$id" -method PUT -session $sumo_session -v 'v1' -body $body)
+}
+
+
+<#
+    .DESCRIPTION
+    /v1/oauthClients/{clientId},delete - Delete an OAuth client (Beta)
+
+    .PARAMETER sumo_session
+    Specify a session, defaults to $sumo_session
+
+    .PARAMETER id
+    The OAuth client ID to delete.
+
+    .OUTPUTS
+    PSCustomObject.
+#>
+function Remove-OAuthClientById {
+    Param(
+        [parameter()][SumoAPISession]$sumo_session = $sumo_session,
+        [parameter(mandatory = $True)]$id
+    )
+    return (invoke-sumo -path "oauthClients/$id" -method DELETE -session $sumo_session -v 'v1')
+}
+
+
+<#
+    .DESCRIPTION
+    /v1/oauthClients/{clientId}/secret/rotate,post - Rotate the client secret for an OAuth client (Beta)
+
+    Returns a new client secret. The previous secret is immediately invalidated.
+
+    .PARAMETER sumo_session
+    Specify a session, defaults to $sumo_session
+
+    .PARAMETER id
+    The OAuth client ID whose secret will be rotated.
+
+    .OUTPUTS
+    PSCustomObject. Contains the new clientSecret.
+#>
+function Reset-OAuthClientSecretById {
+    Param(
+        [parameter()][SumoAPISession]$sumo_session = $sumo_session,
+        [parameter(mandatory = $True)]$id
+    )
+    return (invoke-sumo -path "oauthClients/$id/secret/rotate" -method POST -session $sumo_session -v 'v1')
+}
+
+
+<#
+    .DESCRIPTION
+    /v1/oauthConsents,get - List OAuth consents (Beta)
+
+    .PARAMETER sumo_session
+    Specify a session, defaults to $sumo_session
+
+    .PARAMETER clientId
+    Filter consents by OAuth client ID.
+
+    .PARAMETER userId
+    Filter consents by user ID.
+
+    .PARAMETER limit
+    Max number of results to return. Defaults to 100.
+
+    .PARAMETER token
+    Continuation token for paginating through results.
+
+    .OUTPUTS
+    PSCustomObject.
+#>
+function Get-OAuthConsents {
+    Param(
+        [parameter()][SumoAPISession]$sumo_session = $sumo_session,
+        [parameter()][string]$clientId,
+        [parameter()][string]$userId,
+        [parameter()][int]$limit = 100,
+        [parameter()][string]$token
+    )
+    $params = @{'limit' = $limit }
+    if ($clientId) { $params['clientId'] = $clientId }
+    if ($userId) { $params['userId'] = $userId }
+    if ($token) { $params['token'] = $token }
+    return (invoke-sumo -path "oauthConsents" -method GET -session $sumo_session -v 'v1' -params $params)
+}
+
+
+<#
+    .DESCRIPTION
+    /v1/oauthConsents/{consentId},delete - Delete (revoke) an OAuth consent (Beta)
+
+    .PARAMETER sumo_session
+    Specify a session, defaults to $sumo_session
+
+    .PARAMETER id
+    The OAuth consent ID to delete/revoke.
+
+    .OUTPUTS
+    PSCustomObject.
+#>
+function Remove-OAuthConsentById {
+    Param(
+        [parameter()][SumoAPISession]$sumo_session = $sumo_session,
+        [parameter(mandatory = $True)]$id
+    )
+    return (invoke-sumo -path "oauthConsents/$id" -method DELETE -session $sumo_session -v 'v1')
+}
+#endregion oauth.ps1
+
+#region partitions.ps1
 # auto generated by srcgen partitions 11/17/2020 2:22:05 PM 
 
 
@@ -4459,10 +6073,9 @@ function Get-Partitions {
      )
      return (invoke-sumo -path "partitions/$id/decommission" -method POST -session $sumo_session -v 'v1' )
  }
- 
- 
+#endregion partitions.ps1
 
-######################################################### permissions.ps1 functions ##############################################################
+#region permissions.ps1
 <#
     .DESCRIPTION
     /v2/content/{id}/permissions,get
@@ -4543,9 +6156,9 @@ function Set-ContentPermissionsRemoveById {
     )
     return (invoke-sumo -path "content/$id/permissions/remove" -method PUT -session $sumo_session -v 'v2' -body $body )
 }
- 
+#endregion permissions.ps1
 
-######################################################### roles.ps1 functions ##############################################################
+#region roles.ps1
 # auto generated by srcgen roles 11/20/2020 9:17:48 AM 
 
 
@@ -4738,12 +6351,9 @@ function Set-RoleUserById {
     )
     return (invoke-sumo -path "roles/$roleId/users/$userId" -method PUT -session $sumo_session -v 'v1'  )
 }
- 
- 
+#endregion roles.ps1
 
-######################################################### saml.ps1 functions ##############################################################
-
-######################################################### scheduledviews.ps1 functions ##############################################################
+#region scheduledviews.ps1
 
 # /v1/scheduledViews
 
@@ -4764,8 +6374,9 @@ function get-scheduledViews {
     )
     return (invoke-sumo -path "scheduledViews" -session $sumo_session -v 'v1')
 }
+#endregion scheduledviews.ps1
 
-######################################################### searchjob.ps1 functions ##############################################################
+#region searchjob.ps1
 # an alternative to the sumologic powerhshell sdk start-searchjob
 
 <#
@@ -5309,6 +6920,10 @@ function get-SearchJobResult {
                 write-host "job: $jobid $($job_state.state) after $($tries * $poll_secs) seconds."
                 break
             }
+            elseif ($job_state.state -in @('CANCELLED', 'FORCE PAUSED')) {
+                # terminal: the job will never reach DONE GATHERING RESULTS, so stop polling now
+                break
+            }
             else {
                 Start-Sleep -Seconds $poll_secs
             }
@@ -5323,7 +6938,7 @@ function get-SearchJobResult {
     }   
     Write-Verbose "job poll completed: status: $($job_state.state) jobId: $jobid"
     if ($job_state.state -ne 'DONE GATHERING RESULTS') {
-        Write-Error "Job failed or timed out for job: $jobid `n $($job_state | out-string) after $($tries * $poll_secs) seconds." -ErrorAction Stop; 
+        Write-Error "$(_GetSumoJobFailureMessage -what "search job $jobid" -jobState $job_state -tries $tries -status $job_state.state)`n$($job_state | out-string)" -ErrorAction Stop; 
         return 
     }
     $job_state  | Add-Member -NotePropertyName id -NotePropertyValue $jobid -Force
@@ -5498,11 +7113,11 @@ function New-SearchBatchJob {
                 }
 
                 if ($result.pendingErrors) { 
-                    foreach ($error in $result.pendingErrors) {
-                        if($pendingErrors["$error"]) {
-                            $pendingErrors["$error"]=$pendingErrors["$error"] + 1
+                    foreach ($pendingError in $result.pendingErrors) {
+                        if($pendingErrors["$pendingError"]) {
+                            $pendingErrors["$pendingError"]=$pendingErrors["$pendingError"] + 1
                         } else {
-                            $pendingErrors["$error"]=1
+                            $pendingErrors["$pendingError"]=1
                         }
                         $errors = $errors + 1
                     }
@@ -5531,11 +7146,9 @@ function New-SearchBatchJob {
     Write-Verbose ($result | convertto-json | Out-String)
     return $result 
 }
+#endregion searchjob.ps1
 
-
-######################################################### servicewhitelist.ps1 functions ##############################################################
-
-######################################################### slos.ps1 functions ##############################################################
+#region slos.ps1
 
 <#
     .DESCRIPTION
@@ -5665,7 +7278,7 @@ function Get-SloTree {
          [parameter(Mandatory = $False)][bool]$pathProperty = $True
      )
 
-     if ($id -eq $null) {
+     if ($null -eq $id) {
         $node = Get-SlosRootFolder
      } else {
         $node = Get-SloById -id $id
@@ -5690,9 +7303,9 @@ function Get-SloTree {
     }
      return [Array]$slos
 }
+#endregion slos.ps1
 
-######################################################### sources.ps1 functions ##############################################################
-
+#region sources.ps1
 <#
     .DESCRIPTION
     get /collectors/[collectorId]/sources
@@ -5700,16 +7313,33 @@ function Get-SloTree {
     .PARAMETER sumo_session
     Specify a session, defaults to $sumo_session
 
+    .PARAMETER id
+    Collector id.
+
+    .PARAMETER Download
+    Return the sources in local configuration (JSON file) format: { "api.version": "v1", "sources": [...] },
+    as used by installed collectors with sourceSyncMode Json.
+
+    .EXAMPLE
+    get-sources -id 123 -Download | ConvertTo-Json -Depth 100 | Out-File ./sources.json
+
     .OUTPUTS
     PSCustomObject.
 #>
 function get-sources {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseSingularNouns', '', Justification = 'existing public name, kept for compatibility')]
+    [CmdletBinding()]
     Param(
         [parameter()][SumoAPISession]$sumo_session = $sumo_session,
         [parameter()][string] $v = "v1",
-        [parameter(Mandatory = $true)] $id
-        
+        [parameter(Mandatory = $true)] $id,
+        [parameter()][switch] $Download
     )
+    if ($Download) {
+        $r = _InvokeSumoV1 -session $sumo_session -path "collectors/$id/sources" -params @{ download = 'true' }
+        if (-not $r.Ok) { Write-Error -Message $r.Message -ErrorId "SumoApi.$($r.StatusCode)" -TargetObject $id; return }
+        return $r.Content
+    }
     return (invoke-sumo -path "collectors/$id/sources" -session $sumo_session -v $v )
 }
 
@@ -5732,16 +7362,135 @@ function get-sourceById {
         [parameter(Mandatory = $true)] $id,
         [parameter(Mandatory = $true)] $sourceid
 
-        
+
     )
     return (invoke-sumo -path "collectors/$id/sources/$sourceid" -session $sumo_session -v $v )
 }
 
-######################################################### tokens.ps1 functions ##############################################################
+<#
+    .DESCRIPTION
+    POST /v1/collectors/{collectorId}/sources: adds one source to a collector.
+    To add a source to many collectors, see Add-SourceToCollector.
 
-######################################################### transformationrules.ps1 functions ##############################################################
+    .PARAMETER CollectorId
+    Collector id.
 
-######################################################### users.ps1 functions ##############################################################
+    .PARAMETER Body
+    The source: an object, hashtable or JSON string, wrapped ({ "source": {...} }) or bare.
+
+    .PARAMETER Path
+    A .json file with the source.
+
+    .EXAMPLE
+    New-Source -CollectorId 123 -Body @{ sourceType = 'HTTP'; name = 'my-http'; category = 'prod/app' }
+
+    .EXAMPLE
+    New-Source -CollectorId 123 -Path ./library/source-hostmetrics.json
+
+    .OUTPUTS
+    PSCustomObject. the new source
+#>
+function New-Source {
+    [CmdletBinding(SupportsShouldProcess, DefaultParameterSetName = 'Body')]
+    param(
+        [Parameter(Mandatory)] $CollectorId,
+        [Parameter(Mandatory, ParameterSetName = 'Body')] $Body,
+        [Parameter(Mandatory, ParameterSetName = 'Path')][string] $Path,
+        [SumoAPISession] $sumo_session = $sumo_session
+    )
+    $wrapped = _ConvertToSumoBody -InputObject $Body -Path $Path -Root source
+    if (-not $PSCmdlet.ShouldProcess("collector $CollectorId", "add source '$($wrapped.source.name)'")) { return }
+    $r = _InvokeSumoV1 -session $sumo_session -path "collectors/$CollectorId/sources" -method POST -body $wrapped
+    if (-not $r.Ok) { Write-Error -Message $r.Message -ErrorId "SumoApi.$($r.StatusCode)" -TargetObject $CollectorId; return }
+    return $r.Content.source
+}
+
+<#
+    .DESCRIPTION
+    PUT /v1/collectors/{collectorId}/sources/{sourceId}: replaces a source definition.
+    Gets the source's current ETag first and sends it as If-Match, so the update fails (HTTP 412) if the
+    source changed in the meantime. The body's id is set to -SourceId, as the API requires.
+    To update a source on many collectors, see Update-SourceOnCollector.
+
+    .PARAMETER CollectorId
+    Collector id.
+
+    .PARAMETER SourceId
+    Source id.
+
+    .PARAMETER Body
+    The full source definition: an object, hashtable or JSON string, wrapped or bare. Usually the output
+    of get-sourceById with properties changed.
+
+    .PARAMETER Path
+    A .json file with the source definition.
+
+    .EXAMPLE
+    $s = get-sourceById -id 123 -sourceid 456; $s.category = 'prod/new'; Set-Source -CollectorId 123 -SourceId 456 -Body $s
+
+    .OUTPUTS
+    PSCustomObject. the updated source
+#>
+function Set-Source {
+    [CmdletBinding(SupportsShouldProcess, DefaultParameterSetName = 'Body')]
+    param(
+        [Parameter(Mandatory)] $CollectorId,
+        [Parameter(Mandatory)] $SourceId,
+        [Parameter(Mandatory, ParameterSetName = 'Body')] $Body,
+        [Parameter(Mandatory, ParameterSetName = 'Path')][string] $Path,
+        [SumoAPISession] $sumo_session = $sumo_session
+    )
+    $wrapped = _ConvertToSumoBody -InputObject $Body -Path $Path -Root source
+    $wrapped.source | Add-Member -NotePropertyName id -NotePropertyValue $SourceId -Force
+    if (-not $PSCmdlet.ShouldProcess("source $SourceId on collector $CollectorId", 'update')) { return }
+    $current = _GetSumoV1WithEtag -session $sumo_session -path "collectors/$CollectorId/sources/$SourceId" -key source
+    $r = _InvokeSumoV1 -session $sumo_session -path "collectors/$CollectorId/sources/$SourceId" -method PUT -body $wrapped -etag $current.ETag
+    if (-not $r.Ok) { Write-Error -Message $r.Message -ErrorId "SumoApi.$($r.StatusCode)" -TargetObject $SourceId; return }
+    return $r.Content.source
+}
+
+<#
+    .DESCRIPTION
+    DELETE /v1/collectors/{collectorId}/sources/{sourceId}.
+
+    .PARAMETER CollectorId
+    Collector id. Bound from Get-CollectorSource output in the pipeline.
+
+    .PARAMETER SourceId
+    Source id. Bound from Get-CollectorSource output in the pipeline.
+
+    .PARAMETER Force
+    Don't ask for confirmation.
+
+    .EXAMPLE
+    Remove-Source -CollectorId 123 -SourceId 456
+
+    .EXAMPLE
+    get-collectorByName -Name test | Get-CollectorSource | Where-Object Name -like 'tmp-*' | Remove-Source
+
+    .OUTPUTS
+    None. Writes an error if the delete fails.
+#>
+function Remove-Source {
+    [CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'High')]
+    param(
+        [Parameter(Mandatory, ValueFromPipelineByPropertyName)] $CollectorId,
+        [Parameter(Mandatory, ValueFromPipelineByPropertyName)] $SourceId,
+        [switch] $Force,
+        [SumoAPISession] $sumo_session = $sumo_session
+    )
+    begin {
+        if ($Force -and -not $PSBoundParameters.ContainsKey('Confirm')) { $ConfirmPreference = 'None' }
+    }
+    process {
+        if (-not $PSCmdlet.ShouldProcess("source $SourceId on collector $CollectorId", 'delete')) { return }
+        $r = _InvokeSumoV1 -session $sumo_session -path "collectors/$CollectorId/sources/$SourceId" -method DELETE
+        if (-not $r.Ok) { Write-Error -Message $r.Message -ErrorId "SumoApi.$($r.StatusCode)" -TargetObject $SourceId }
+    }
+}
+#endregion sources.ps1
+
+#region users.ps1
 # auto generated by srcgen users 11/20/2020 9:17:48 AM 
 
 
@@ -5885,7 +7634,7 @@ function Get-Users {
  <#
      .DESCRIPTION
      /v1/users/{id}/email/requestChange,post
-     An email with an activation link is sent to the user?s new email address. The user must click the link in the email within seven days to complete the email address change, or the link will expire.
+     An email with an activation link is sent to the user’s new email address. The user must click the link in the email within seven days to complete the email address change, or the link will expire.
  
      .PARAMETER sumo_session
      Specify a session, defaults to $sumo_session
@@ -5991,188 +7740,217 @@ function Get-Users {
      )
      return (invoke-sumo -path "users/$id/unlock" -method POST -session $sumo_session -v 'v1' )
  }
- 
+#endregion users.ps1
 
-
-######################################################### Export Functions ##############################################################
-#Export-ModuleMember -Cmdlet new-ContentSession
-#Export-ModuleMember -Function getQueryString
-#Export-ModuleMember -Cmdlet invoke-sumo
-#Export-ModuleMember -Cmdlet copy-proppy
-#Export-ModuleMember -Function convertSumoDecimalContentIdToHexId
-#Export-ModuleMember -Cmdlet New-MultipartBoundary
-#Export-ModuleMember -Cmdlet New-MultipartContent
-#Export-ModuleMember -Function getArrayIndex 
-#Export-ModuleMember -Function batchReplace
-#Export-ModuleMember -Cmdlet Get-AccessKey
-#Export-ModuleMember -Cmdlet New-AccessKey
-#Export-ModuleMember -Cmdlet Get-AccessKeyPersonal
-#Export-ModuleMember -Cmdlet Remove-AccessKeyById
-#Export-ModuleMember -Cmdlet Set-AccessKeyById
-#Export-ModuleMember -Cmdlet Get-AccountStatus
-#Export-ModuleMember -Cmdlet Get-AccountSubdomain
-#Export-ModuleMember -Cmdlet Get-AccountUsageForecast
-#Export-ModuleMember -Cmdlet Start-AccountUsageReport
-#Export-ModuleMember -Cmdlet Get-AccountUsageReportJobStatus
-#Export-ModuleMember -Cmdlet Get-Apps
-#Export-ModuleMember -Cmdlet Get-AppInstallStatusById
-#Export-ModuleMember -Cmdlet Get-AppById
-#Export-ModuleMember -Cmdlet New-AppInstallById
-#Export-ModuleMember -Cmdlet Install-SumoApp
-#Export-ModuleMember -Cmdlet get-collectors
-#Export-ModuleMember -Cmdlet get-offlineCollectors
-#Export-ModuleMember -Cmdlet get-collectorById
-#Export-ModuleMember -Cmdlet get-collectorByName
-#Export-ModuleMember -Cmdlet Get-Connections
-#Export-ModuleMember -Cmdlet New-Connection
-#Export-ModuleMember -Cmdlet New-ConnectionTest
-#Export-ModuleMember -Cmdlet Remove-ConnectionById
-#Export-ModuleMember -Cmdlet Get-ConnectionById
-#Export-ModuleMember -Cmdlet Set-ConnectionById
-#Export-ModuleMember -Cmdlet get-ContentByPath
-#Export-ModuleMember -Cmdlet get-ContentPath
-#Export-ModuleMember -Cmdlet start-ContentExportJob
-#Export-ModuleMember -Cmdlet get-ContentExportJobStatus
-#Export-ModuleMember -Cmdlet get-ContentExportJobResult
-#Export-ModuleMember -Cmdlet get-ExportContent
-#Export-ModuleMember -Cmdlet start-ContentCopyJob
-#Export-ModuleMember -Cmdlet get-ContentCopyJobStatus
-#Export-ModuleMember -Cmdlet start-ContentImportJob
-#Export-ModuleMember -Cmdlet Get-ContentFoldersImportStatusById
-#Export-ModuleMember -Cmdlet Move-ContentById
-#Export-ModuleMember -Cmdlet Get-ContentFolderById
-#Export-ModuleMember -Cmdlet Set-ContentFoldersById
-#Export-ModuleMember -Cmdlet Get-Dashboards
-#Export-ModuleMember -Cmdlet New-Dashboard
-#Export-ModuleMember -Cmdlet Remove-DashboardById
-#Export-ModuleMember -Cmdlet Get-DashboardById
-#Export-ModuleMember -Cmdlet Set-DashboardById
-#Export-ModuleMember -Cmdlet Get-DashboardContentIdById
-#Export-ModuleMember -Cmdlet Edit-DashboardPanelQueries
-#Export-ModuleMember -Cmdlet New-DashboardReportJob
-#Export-ModuleMember -Cmdlet Get-DashboardReportJobsResultById
-#Export-ModuleMember -Cmdlet Get-DashboardReportJobsStatusById
-#Export-ModuleMember -Cmdlet Export-DashboardReport
-#Export-ModuleMember -Cmdlet Get-ExtractionRules
-#Export-ModuleMember -Cmdlet New-ExtractionRule
-#Export-ModuleMember -Cmdlet Remove-ExtractionRuleById
-#Export-ModuleMember -Cmdlet Get-ExtractionRuleById
-#Export-ModuleMember -Cmdlet Set-ExtractionRuleById
-#Export-ModuleMember -Cmdlet Get-Fields
-#Export-ModuleMember -Cmdlet New-Field
-#Export-ModuleMember -Cmdlet Get-FieldsBuiltin
-#Export-ModuleMember -Cmdlet Get-FieldBuiltinById
-#Export-ModuleMember -Cmdlet Get-FieldsDropped
-#Export-ModuleMember -Cmdlet Get-FieldsQuota
-#Export-ModuleMember -Cmdlet Remove-FieldById
-#Export-ModuleMember -Cmdlet Get-FieldById
-#Export-ModuleMember -Cmdlet Set-FieldDisableById
-#Export-ModuleMember -Cmdlet Set-FieldEnableById
-#Export-ModuleMember -Cmdlet get-Folder
-#Export-ModuleMember -Cmdlet get-PersonalFolder
-#Export-ModuleMember -Cmdlet get-GlobalFolder
-#Export-ModuleMember -Cmdlet get-adminRecommended
-#Export-ModuleMember -Cmdlet get-folderJobStatus
-#Export-ModuleMember -Cmdlet get-folderJobResult
-#Export-ModuleMember -Cmdlet get-folderGlobalContent
-#Export-ModuleMember -Cmdlet new-folder
-#Export-ModuleMember -Cmdlet Get-HealthEvents
-#Export-ModuleMember -Cmdlet Get-HealthEventResources
-#Export-ModuleMember -Cmdlet Get-hierarchies
-#Export-ModuleMember -Cmdlet New-hierarchy
-#Export-ModuleMember -Cmdlet Remove-hierarchyById
-#Export-ModuleMember -Cmdlet Get-hierarchyById
-#Export-ModuleMember -Cmdlet Get-IngestBudgetsv1
-#Export-ModuleMember -Cmdlet New-IngestBudgetsv1
-#Export-ModuleMember -Cmdlet Remove-IngestBudgetv1ById
-#Export-ModuleMember -Cmdlet Get-IngestBudgetv1ById
-#Export-ModuleMember -Cmdlet Set-IngestBudgetv1ById
-#Export-ModuleMember -Cmdlet Get-IngestBudgetv1CollectorsById
-#Export-ModuleMember -Cmdlet Remove-IngestBudgetv1CollectorsById
-#Export-ModuleMember -Cmdlet Set-IngestBudgetv1CollectorsById
-#Export-ModuleMember -Cmdlet Reset-IngestBudgetv1UsageResetById
-#Export-ModuleMember -Cmdlet Get-IngestBudgetsv2
-#Export-ModuleMember -Cmdlet New-IngestBudgetsv2
-#Export-ModuleMember -Cmdlet Remove-IngestBudgetv2ById
-#Export-ModuleMember -Cmdlet Get-IngestBudgetv2ById
-#Export-ModuleMember -Cmdlet Set-IngestBudgetv2ById
-#Export-ModuleMember -Cmdlet Reset-IngestBudgetv2UsageResetById
-#Export-ModuleMember -Cmdlet Get-LogSearchesEstimatedUsage
-#Export-ModuleMember -Cmdlet New-LookupTable
-#Export-ModuleMember -Cmdlet Get-LookupTableJobsStatusById
-#Export-ModuleMember -Cmdlet Remove-LookupTableById
-#Export-ModuleMember -Cmdlet Get-LookupTableById
-#Export-ModuleMember -Cmdlet Set-LookupTableById
-#Export-ModuleMember -Cmdlet Remove-LookupTableRowById
-#Export-ModuleMember -Cmdlet New-LookupTableRowById
-#Export-ModuleMember -Cmdlet New-LookupTableTruncateById
-#Export-ModuleMember -Cmdlet Set-LookupTableFromCsv
-#Export-ModuleMember -Cmdlet Get-MetricsAlertMonitors
-#Export-ModuleMember -Cmdlet New-MetricsAlertMonitor
-#Export-ModuleMember -Cmdlet Remove-MetricsAlertMonitorById
-#Export-ModuleMember -Cmdlet Get-MetricsAlertMonitorById
-#Export-ModuleMember -Cmdlet Set-MetricsAlertMonitorById
-#Export-ModuleMember -Cmdlet New-MetricsAlertMonitorMuteById
-#Export-ModuleMember -Cmdlet New-MetricsAlertMonitorUnmuteById
-#Export-ModuleMember -Cmdlet New-MetricsSearch
-#Export-ModuleMember -Cmdlet Remove-MetricsSearchById
-#Export-ModuleMember -Cmdlet Get-MetricsSearchById
-#Export-ModuleMember -Cmdlet Set-MetricsSearchById
-#Export-ModuleMember -Cmdlet Get-MonitorsBulkByIds
-#Export-ModuleMember -Cmdlet Get-MonitorsObjectByPath
-#Export-ModuleMember -Cmdlet Get-MonitorsRoot
-#Export-ModuleMember -Cmdlet Get-MonitorsSearch
-#Export-ModuleMember -Cmdlet Get-MonitorsUsageInfo
-#Export-ModuleMember -Cmdlet Remove-MonitorById
-#Export-ModuleMember -Cmdlet Get-MonitorsObjectById
-#Export-ModuleMember -Cmdlet Set-MonitorById
-#Export-ModuleMember -Cmdlet Copy-MonitorById
-#Export-ModuleMember -Cmdlet Get-MonitorExportById
-#Export-ModuleMember -Cmdlet Move-MonitorById
-#Export-ModuleMember -Cmdlet Get-MonitorsObjectPathById
-#Export-ModuleMember -Cmdlet New-MonitorImportById
-#Export-ModuleMember -Cmdlet Get-Partitions
-#Export-ModuleMember -Cmdlet New-Partition
-#Export-ModuleMember -Cmdlet Get-PartitionById
-#Export-ModuleMember -Cmdlet Set-PartitionById
-#Export-ModuleMember -Cmdlet New-PartitionCancelRetentionUpdateById
-#Export-ModuleMember -Cmdlet Set-PartitionDecommissionById
-#Export-ModuleMember -Cmdlet Get-ContentPermissionsById
-#Export-ModuleMember -Cmdlet Set-ContentPermissionsAddById
-#Export-ModuleMember -Cmdlet Set-ContentPermissionsRemoveById
-#Export-ModuleMember -Cmdlet Get-Roles
-#Export-ModuleMember -Cmdlet New-Role
-#Export-ModuleMember -Cmdlet Remove-RoleById
-#Export-ModuleMember -Cmdlet Get-RoleById
-#Export-ModuleMember -Cmdlet Set-RoleById
-#Export-ModuleMember -Cmdlet Remove-RoleUserById
-#Export-ModuleMember -Cmdlet Set-RoleUserById
-#Export-ModuleMember -Cmdlet get-scheduledViews
-#Export-ModuleMember -Cmdlet get-epochDate 
-#Export-ModuleMember -Cmdlet get-DateStringFromEpoch 
-#Export-ModuleMember -Cmdlet get-timeslices 
-#Export-ModuleMember -Function sumotime
-#Export-ModuleMember -Function sumolast
-#Export-ModuleMember -Function epocvalidation 
-#Export-ModuleMember -Cmdlet New-SearchQuery
-#Export-ModuleMember -Cmdlet New-SearchJob
-#Export-ModuleMember -Cmdlet get-SearchJobStatus
-#Export-ModuleMember -Cmdlet Export-SearchJobEvents
-#Export-ModuleMember -Cmdlet get-SearchJobResult
-#Export-ModuleMember -Cmdlet New-SearchBatchJob
-#Export-ModuleMember -Cmdlet Get-SlosRootFolder
-#Export-ModuleMember -Cmdlet Get-SloById
-#Export-ModuleMember -Cmdlet Get-SloPathById
-#Export-ModuleMember -Cmdlet Get-SloByPath
-#Export-ModuleMember -Cmdlet Get-SloTree
-#Export-ModuleMember -Cmdlet get-sources
-#Export-ModuleMember -Cmdlet get-sourceById
-#Export-ModuleMember -Cmdlet Get-Users
-#Export-ModuleMember -Cmdlet New-User
-#Export-ModuleMember -Cmdlet Remove-UserById
-#Export-ModuleMember -Cmdlet Get-UserById
-#Export-ModuleMember -Cmdlet Set-UserById
-#Export-ModuleMember -Cmdlet New-UserEmailRequestChangeById
-#Export-ModuleMember -Cmdlet Set-UserMfaDisableById
-#Export-ModuleMember -Cmdlet Reset-UserPasswordById
-#Export-ModuleMember -Cmdlet Set-UserUnlockById
+Export-ModuleMember -Function @(
+    'Add-SourceToCollector'
+    'batchReplace'
+    'convertSumoDecimalContentIdToHexId'
+    'Copy-MonitorById'
+    'copy-proppy'
+    'Edit-DashboardPanelQueries'
+    'epocvalidation'
+    'Export-DashboardReport'
+    'Export-SearchJobEvents'
+    'Find-Collector'
+    'Get-AccessKey'
+    'Get-AccessKeyPersonal'
+    'Get-AccountStatus'
+    'Get-AccountSubdomain'
+    'Get-AccountUsageForecast'
+    'Get-AccountUsageReportJobStatus'
+    'get-adminRecommended'
+    'Get-AppById'
+    'Get-AppInstallStatusById'
+    'Get-Apps'
+    'get-collectorById'
+    'get-collectorByName'
+    'Get-CollectorLatestVersion'
+    'get-collectors'
+    'Get-CollectorSource'
+    'Get-CollectorUpgradeStatus'
+    'Get-CollectorUpgradeTarget'
+    'Get-CollectorVersionReport'
+    'Get-ConnectionById'
+    'Get-Connections'
+    'get-ContentByPath'
+    'get-ContentCopyJobStatus'
+    'get-ContentExportJobResult'
+    'get-ContentExportJobStatus'
+    'Get-ContentFolderById'
+    'Get-ContentFoldersImportStatusById'
+    'get-ContentPath'
+    'Get-ContentPermissionsById'
+    'Get-DashboardById'
+    'Get-DashboardContentIdById'
+    'Get-DashboardReportJobsResultById'
+    'Get-DashboardReportJobsStatusById'
+    'Get-Dashboards'
+    'get-DateStringFromEpoch'
+    'get-epochDate'
+    'get-ExportContent'
+    'Get-ExtractionRuleById'
+    'Get-ExtractionRules'
+    'Get-FieldBuiltinById'
+    'Get-FieldById'
+    'Get-Fields'
+    'Get-FieldsBuiltin'
+    'Get-FieldsDropped'
+    'Get-FieldsQuota'
+    'get-Folder'
+    'get-folderGlobalContent'
+    'get-folderJobResult'
+    'get-folderJobStatus'
+    'get-GlobalFolder'
+    'Get-HealthEventResources'
+    'Get-HealthEvents'
+    'Get-hierarchies'
+    'Get-hierarchyById'
+    'Get-IngestBudgetsv1'
+    'Get-IngestBudgetsv2'
+    'Get-IngestBudgetv1ById'
+    'Get-IngestBudgetv1CollectorsById'
+    'Get-IngestBudgetv2ById'
+    'Get-LogSearchesEstimatedUsage'
+    'Get-LookupTableById'
+    'Get-LookupTableJobsStatusById'
+    'Get-MetricsAlertMonitorById'
+    'Get-MetricsAlertMonitors'
+    'Get-MetricsSearchById'
+    'Get-MonitorExportById'
+    'Get-MonitorsBulkByIds'
+    'Get-MonitorsObjectById'
+    'Get-MonitorsObjectByPath'
+    'Get-MonitorsObjectPathById'
+    'Get-MonitorsRoot'
+    'Get-MonitorsSearch'
+    'Get-MonitorsUsageInfo'
+    'Get-OAuthClientById'
+    'Get-OAuthClients'
+    'Get-OAuthConsents'
+    'Get-OAuthScopes'
+    'get-offlineCollectors'
+    'Get-PartitionById'
+    'Get-Partitions'
+    'get-PersonalFolder'
+    'Get-RoleById'
+    'Get-Roles'
+    'get-scheduledViews'
+    'get-SearchJobResult'
+    'get-SearchJobStatus'
+    'Get-SloById'
+    'Get-SloByPath'
+    'Get-SloPathById'
+    'Get-SlosRootFolder'
+    'Get-SloTree'
+    'get-sourceById'
+    'get-sources'
+    'get-timeslices'
+    'Get-UpgradableCollector'
+    'Get-UserById'
+    'Get-Users'
+    'getArrayIndex'
+    'getQueryString'
+    'Hide-SumoSecrets'
+    'Install-SumoApp'
+    'Invoke-CollectorUpgrade'
+    'invoke-sumo'
+    'Move-ContentById'
+    'Move-MonitorById'
+    'New-AccessKey'
+    'New-AppInstallById'
+    'New-Connection'
+    'New-ConnectionTest'
+    'new-ContentSession'
+    'New-Dashboard'
+    'New-DashboardReportJob'
+    'New-ExtractionRule'
+    'New-Field'
+    'new-folder'
+    'New-hierarchy'
+    'New-HostedCollector'
+    'New-IngestBudgetsv1'
+    'New-IngestBudgetsv2'
+    'New-LookupTable'
+    'New-LookupTableRowById'
+    'New-LookupTableTruncateById'
+    'New-MetricsAlertMonitor'
+    'New-MetricsAlertMonitorMuteById'
+    'New-MetricsAlertMonitorUnmuteById'
+    'New-MetricsSearch'
+    'New-MonitorImportById'
+    'New-MultipartBoundary'
+    'New-MultipartContent'
+    'New-OAuthClient'
+    'New-Partition'
+    'New-PartitionCancelRetentionUpdateById'
+    'New-Role'
+    'New-SearchBatchJob'
+    'New-SearchJob'
+    'New-SearchQuery'
+    'New-Source'
+    'New-User'
+    'New-UserEmailRequestChangeById'
+    'Remove-AccessKeyById'
+    'Remove-Collector'
+    'Remove-ConnectionById'
+    'Remove-DashboardById'
+    'Remove-ExtractionRuleById'
+    'Remove-FieldById'
+    'Remove-hierarchyById'
+    'Remove-IngestBudgetv1ById'
+    'Remove-IngestBudgetv1CollectorsById'
+    'Remove-IngestBudgetv2ById'
+    'Remove-LookupTableById'
+    'Remove-LookupTableRowById'
+    'Remove-MetricsAlertMonitorById'
+    'Remove-MetricsSearchById'
+    'Remove-MonitorById'
+    'Remove-OAuthClientById'
+    'Remove-OAuthConsentById'
+    'Remove-OfflineCollectors'
+    'Remove-RoleById'
+    'Remove-RoleUserById'
+    'Remove-Source'
+    'Remove-UserById'
+    'Reset-IngestBudgetv1UsageResetById'
+    'Reset-IngestBudgetv2UsageResetById'
+    'Reset-OAuthClientSecretById'
+    'Reset-UserPasswordById'
+    'Resolve-SumoEndpoint'
+    'Set-AccessKeyById'
+    'Set-Collector'
+    'Set-ConnectionById'
+    'Set-ContentFoldersById'
+    'Set-ContentPermissionsAddById'
+    'Set-ContentPermissionsRemoveById'
+    'Set-DashboardById'
+    'Set-ExtractionRuleById'
+    'Set-FieldDisableById'
+    'Set-FieldEnableById'
+    'Set-IngestBudgetv1ById'
+    'Set-IngestBudgetv1CollectorsById'
+    'Set-IngestBudgetv2ById'
+    'Set-LookupTableById'
+    'Set-LookupTableFromCsv'
+    'Set-MetricsAlertMonitorById'
+    'Set-MetricsSearchById'
+    'Set-MonitorById'
+    'Set-OAuthClientById'
+    'Set-PartitionById'
+    'Set-PartitionDecommissionById'
+    'Set-RoleById'
+    'Set-RoleUserById'
+    'Set-Source'
+    'Set-UserById'
+    'Set-UserMfaDisableById'
+    'Set-UserUnlockById'
+    'Start-AccountUsageReport'
+    'Start-CollectorUpgrade'
+    'start-ContentCopyJob'
+    'start-ContentExportJob'
+    'start-ContentImportJob'
+    'sumolast'
+    'sumotime'
+    'Update-SourceOnCollector'
+)

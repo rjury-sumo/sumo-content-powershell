@@ -12,7 +12,7 @@
 RootModule = 'sumologic-content.psm1'
 
 # Version number of this module.
-ModuleVersion = '1.0.16'
+ModuleVersion = '1.1.0'
 #
 # Supported PSEditions
 CompatiblePSEditions = @('Core')
@@ -317,7 +317,17 @@ PrivateData = @{
         # IconUri = ''
 
         # ReleaseNotes of this module
-        # ReleaseNotes = ''
+        ReleaseNotes = @'
+1.1.0
+- Collector management: get-collectors -All/-Filter, Find-Collector, Get-CollectorVersionReport.
+- Collector upgrades: Get-UpgradableCollector, Invoke-CollectorUpgrade (batches, polling, timeouts, -WhatIf, stops after a failed batch).
+- Sources on many collectors: Get-CollectorSource, Add-SourceToCollector, Update-SourceOnCollector.
+- New-Source, Set-Source, Remove-Source, Set-Collector, Remove-Collector, Remove-OfflineCollectors, New-HostedCollector. Updates use ETag/If-Match.
+- invoke-sumo retries rate-limited (429) and transient (502/503/504) requests; structured API errors.
+- Security (from 1.0.16): endpoint validation, secrets masked in -Verbose output.
+- Fixes: get-offlineCollectors, copy-proppy, job polling, missing exports.
+Full notes: https://github.com/rjury-sumo/sumo-content-powershell/blob/master/CHANGELOG.md
+'@
 
         # Prerelease string of this module
         # Prerelease = ''
