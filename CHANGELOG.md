@@ -1,4 +1,4 @@
-## UNRELEASED
+## 1.1.0 (Dec 23 2026) - collector management
 ### Added
 - Collector management (docs/collectors.md), covering what the sumo_mgmt.py collector-management-client script does:
   - listing: `get-collectors -All` (pages through every collector) and `-Filter installed|hosted|dead|alive`; `get-offlineCollectors -AliveBeforeDays`, `-All`, `-limit`, `-offset`; `Find-Collector` (client side filter on name, category, version, id, type, alive, sourceSyncMode or a script block); `Get-CollectorVersionReport` (with `-Summary`).
