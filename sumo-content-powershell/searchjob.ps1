@@ -541,6 +541,10 @@ function get-SearchJobResult {
                 write-host "job: $jobid $($job_state.state) after $($tries * $poll_secs) seconds."
                 break
             }
+            elseif ($job_state.state -in @('CANCELLED', 'FORCE PAUSED')) {
+                # terminal: the job will never reach DONE GATHERING RESULTS, so stop polling now
+                break
+            }
             else {
                 Start-Sleep -Seconds $poll_secs
             }
@@ -555,7 +559,7 @@ function get-SearchJobResult {
     }   
     Write-Verbose "job poll completed: status: $($job_state.state) jobId: $jobid"
     if ($job_state.state -ne 'DONE GATHERING RESULTS') {
-        Write-Error "Job failed or timed out for job: $jobid `n $($job_state | out-string) after $($tries * $poll_secs) seconds." -ErrorAction Stop; 
+        Write-Error "$(_GetSumoJobFailureMessage -what "search job $jobid" -jobState $job_state -tries $tries -status $job_state.state)`n$($job_state | out-string)" -ErrorAction Stop; 
         return 
     }
     $job_state  | Add-Member -NotePropertyName id -NotePropertyValue $jobid -Force
@@ -730,11 +734,11 @@ function New-SearchBatchJob {
                 }
 
                 if ($result.pendingErrors) { 
-                    foreach ($error in $result.pendingErrors) {
-                        if($pendingErrors["$error"]) {
-                            $pendingErrors["$error"]=$pendingErrors["$error"] + 1
+                    foreach ($pendingError in $result.pendingErrors) {
+                        if($pendingErrors["$pendingError"]) {
+                            $pendingErrors["$pendingError"]=$pendingErrors["$pendingError"] + 1
                         } else {
-                            $pendingErrors["$error"]=1
+                            $pendingErrors["$pendingError"]=1
                         }
                         $errors = $errors + 1
                     }

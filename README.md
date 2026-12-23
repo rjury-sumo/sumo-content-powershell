@@ -113,10 +113,26 @@ Requires Pester 5 or later (tested with 5.3 and 6.3).
 This folder contains files with sumo api endpoints and automation to bulk generate api code. This generated code in ./src is the basis for most of the module code.
 
 ## module rebuild
-- update *.ps1 code in ./sumo-content-powershell as required
-- (ideally)write some pester tests 
+- update *.ps1 code in ./sumo-content-powershell as required. Never edit `sumologic-content.psm1` by hand; it is generated.
+- (ideally) write some pester tests
 - ensure tests pass
-- run ./_build.ps1. this will update the psm and psd files.
+- run `./sumo-content-powershell/_build.ps1` (works from any folder). This regenerates the psm1 and the
+  `FunctionsToExport` list in the psd1. It does **not** change the version.
+- functions whose name starts with `_` are private: other module functions can use them but they are not exported.
+
+## lint and CI
+- the analyzer rules are in PSScriptAnalyzerSettings.psd1 (VS Code uses them automatically):
+  `Invoke-ScriptAnalyzer -Path ./sumo-content-powershell/_core.ps1 -Settings ./PSScriptAnalyzerSettings.psd1`
+- unit tests (offline, no credentials): `Invoke-Pester ./sumologic-content.Unit.Tests.ps1`
+- GitHub Actions (.github/workflows/ci.yml) runs the analyzer, the unit tests and a build check on every push. The build check fails if the committed psm1/psd1 don't match a fresh `_build.ps1` run.
+- live tests run in CI only when started by hand (Actions > CI > Run workflow > live). They need repository secrets SUMO_ACCESS_ID and SUMO_ACCESS_KEY for the AU sandbox org.
+- dev notes and the improvement backlog: [docs/dev](docs/dev)
+
+## releasing
+Versions follow [semver](https://semver.org): `Patch` for fixes, `Minor` for new features, `Major` for breaking changes.
+- move the `## UNRELEASED` notes in CHANGELOG.md under a new version heading
+- `./sumo-content-powershell/_build.ps1 -Bump Minor` (or `-Bump Patch`, `-Version 1.2.3`); `-WhatIf` previews
+- commit, `git tag vX.Y.Z`, then publish with publish.psm1
 
 # TODO
 write more tests!

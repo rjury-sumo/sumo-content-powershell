@@ -1,3 +1,4 @@
 {
-    "powershell.pester.codeLens": false
+    "powershell.pester.codeLens": false,
+    "powershell.scriptAnalysis.settingsPath": "PSScriptAnalyzerSettings.psd1"
 }

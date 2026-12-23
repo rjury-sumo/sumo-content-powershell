@@ -1,0 +1,110 @@
+# CI for sumologic-content.
+#   lint + unit tests + build check: every push and pull request (no secrets needed)
+#   live tests against the AU sandbox org: manual only (Actions tab > CI > Run workflow > live = true),
+#   using repository secrets SUMO_ACCESS_ID and SUMO_ACCESS_KEY.
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      live:
+        description: Also run the live API tests against the AU sandbox org
+        type: boolean
+        default: false
+
+# least privilege: the workflow only reads the repo
+permissions:
+  contents: read
+
+# a newer push to the same branch cancels the older run
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PESTER_VERSION: 5.9.2
+  PSSA_VERSION: 1.25.0
+
+jobs:
+  test:
+    name: Lint, unit tests, build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install pinned test tools
+        run: |
+          Install-PSResource -Name Pester -Version $env:PESTER_VERSION -TrustRepository -Quiet
+          Install-PSResource -Name PSScriptAnalyzer -Version $env:PSSA_VERSION -TrustRepository -Quiet
+          Get-Module -ListAvailable Pester, PSScriptAnalyzer | Select-Object Name, Version
+
+      - name: PSScriptAnalyzer (fails on Error severity)
+        run: |
+          # the generated sumologic-content.psm1 is excluded: its source .ps1 files are analysed instead
+          $files = @(Get-ChildItem ./sumo-content-powershell/*.ps1, ./*.ps1, ./*.psm1 | Where-Object Length -gt 0)
+          $results = $files | ForEach-Object { Invoke-ScriptAnalyzer -Path $_.FullName -Settings ./PSScriptAnalyzerSettings.psd1 }
+          foreach ($r in $results) {
+            $level = if ($r.Severity -eq 'Error') { 'error' } elseif ($r.Severity -eq 'Warning') { 'warning' } else { 'notice' }
+            if ($level -ne 'notice') {
+              # GitHub annotations show these inline on the PR diff
+              Write-Output "::$level file=$($r.ScriptPath | Resolve-Path -Relative),line=$($r.Line)::$($r.RuleName): $($r.Message)"
+            }
+          }
+          $results | Group-Object Severity | ForEach-Object { "{0}: {1}" -f $_.Name, $_.Count }
+          $errors = @($results | Where-Object Severity -eq 'Error')
+          if ($errors) { throw "$($errors.Count) PSScriptAnalyzer error(s)" }
+
+      - name: Unit tests
+        run: |
+          $config = New-PesterConfiguration
+          $config.Run.Path = './sumologic-content.Unit.Tests.ps1'
+          $config.Run.Exit = $true
+          $config.Output.Verbosity = 'Detailed'
+          $config.TestResult.Enabled = $true
+          $config.TestResult.OutputPath = 'unit-test-results.xml'
+          Invoke-Pester -Configuration $config
+
+      - name: Upload unit test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: unit-test-results
+          path: unit-test-results.xml
+
+      - name: Build and check the committed module is up to date
+        run: |
+          ./sumo-content-powershell/_build.ps1
+          git diff --exit-code -- sumo-content-powershell/sumologic-content.psm1 sumo-content-powershell/sumologic-content.psd1
+          if ($LASTEXITCODE -ne 0) {
+            throw "sumologic-content.psm1/psd1 are out of date. Run ./sumo-content-powershell/_build.ps1 and commit the result."
+          }
+
+  live:
+    name: Live tests (AU sandbox)
+    needs: test
+    if: github.event_name == 'workflow_dispatch' && inputs.live
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      SUMO_ACCESS_ID: ${{ secrets.SUMO_ACCESS_ID }}
+      SUMO_ACCESS_KEY: ${{ secrets.SUMO_ACCESS_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Pester
+        run: Install-PSResource -Name Pester -Version $env:PESTER_VERSION -TrustRepository -Quiet
+
+      - name: Live tests
+        run: |
+          $config = New-PesterConfiguration
+          $config.Run.Path = './sumologic-content.Tests.ps1'
+          $config.Run.Exit = $true
+          $config.Output.Verbosity = 'Detailed'
+          Invoke-Pester -Configuration $config

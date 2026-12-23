@@ -79,6 +79,8 @@ $global:scriptDir = Split-Path -Path $MyInvocation.MyCommand.Definition -Parent
     SumoAPISession. Contains endpoint, Name, isAdminMode and WebSession properties
 #>
 function new-ContentSession() {
+    # the access key arrives as plain text (parameter or SUMO_ACCESS_KEY env var); see BP-25 in docs/dev/best-practice-improvements.md
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingConvertToSecureStringWithPlainText', '', Justification = 'key is supplied as plain text by design until -Credential support (BP-25)')]
     Param(
         [parameter(Mandatory = $false)][string] $endpoint = $env:SUMO_DEPLOYMENT,
         [parameter(Mandatory = $false)][string] $accessid = $env:SUMO_ACCESS_ID,
@@ -168,6 +170,144 @@ function getQueryString([hashtable]$form) {
     $sections -join "&"
 }
 
+# private: error text for an async job (content export, folder, dashboard report, search) that did not
+# succeed. Distinguishes a job the API reported as failed (with its reason) from one that ran out of polls.
+function _GetSumoJobFailureMessage {
+    param([string] $what, $jobState, [int] $tries, [string] $status)
+    if (-not $status) { $status = "$($jobState.status)" }
+    $reason = @($jobState.error.message, $jobState.statusMessage, $jobState.error.code) | Where-Object { $_ } | Select-Object -First 1
+    if ($status -and $status -notmatch '^(InProgress|NOT STARTED|GATHERING RESULTS.*)$') {
+        return "$what ended with status '$status'" + $(if ($reason) { ": $reason" } else { '' })
+    }
+    return "$what timed out after $tries polls (last status: '$status'). Increase the max tries / poll interval parameters."
+}
+
+# Retry settings used by invoke-sumo. Override per call with invoke-sumo -maxRetries.
+$script:SumoRetryPolicy = @{
+    MaxRetries       = 3
+    BaseDelaySeconds = 1
+    MaxDelaySeconds  = 30
+}
+
+# private: seconds to wait before retry number $attempt (1-based).
+# Uses the Retry-After header (seconds or an HTTP date) when present, otherwise exponential backoff with jitter.
+function _GetSumoRetryDelay {
+    param($response, [int] $attempt)
+    $policy = $script:SumoRetryPolicy
+    $delay = $null
+
+    if ($response -and $response.Headers -and $response.Headers.ContainsKey('Retry-After')) {
+        $retryAfter = "$(@($response.Headers['Retry-After'])[0])".Trim()
+        $seconds = 0
+        $date = [datetimeoffset]::MinValue
+        if ([int]::TryParse($retryAfter, [ref]$seconds)) {
+            $delay = $seconds
+        }
+        elseif ([datetimeoffset]::TryParse($retryAfter, [ref]$date)) {
+            $delay = ($date - [datetimeoffset]::UtcNow).TotalSeconds
+        }
+    }
+
+    if ($null -eq $delay) {
+        $base = $policy.BaseDelaySeconds * [math]::Pow(2, $attempt - 1)
+        $delay = $base + (Get-Random -Minimum 0.0 -Maximum ([math]::Max($policy.BaseDelaySeconds, 0.001) * 0.25))
+    }
+    return [math]::Min([math]::Max($delay, 0), $policy.MaxDelaySeconds)
+}
+
+# private: sends the request, retrying rate limits (429) for any method, and 502/503/504 or network errors
+# for idempotent methods only. Returns the final response, or $null after writing the error for a network
+# failure (the same outcome as before retries were added).
+function _InvokeSumoWebRequestWithRetry {
+    param([hashtable] $request, [int] $maxRetries)
+    $idempotent = "$($request.Method)".ToUpper() -in @('GET', 'HEAD', 'PUT', 'DELETE', 'OPTIONS')
+    $attempt = 0
+
+    while ($true) {
+        $response = $null
+        $networkError = $null
+        try {
+            $response = Invoke-WebRequest @request
+        }
+        catch {
+            $networkError = $_
+        }
+
+        $retryable = if ($networkError) { $idempotent }
+        else { $response.StatusCode -eq 429 -or ($idempotent -and $response.StatusCode -in @(502, 503, 504)) }
+
+        if (-not $retryable -or $attempt -ge $maxRetries) {
+            if ($networkError) {
+                Write-Error -ErrorRecord $networkError
+                return $null
+            }
+            return $response
+        }
+
+        $attempt++
+        $delay = _GetSumoRetryDelay -response $response -attempt $attempt
+        $reason = if ($networkError) { "network error: $($networkError.Exception.Message)" } else { "HTTP $($response.StatusCode)" }
+        Write-Verbose ("retry {0} of {1} for {2} {3} after {4}; waiting {5:N1}s" -f $attempt, $maxRetries, $request.Method, $request.Uri, $reason, $delay)
+        Start-Sleep -Milliseconds ([int]($delay * 1000))
+    }
+}
+
+# private: builds Write-Error parameters for an HTTP error response, so invoke-sumo can write ONE structured
+# error record. Handles both Sumo error formats: { id, code, message } and { id, errors: [ { code, message } ] },
+# and non JSON bodies (e.g. an HTML 502 page from a proxy).
+function _GetSumoApiErrorInfo {
+    param($response, [string] $method, [string] $uri)
+    $status = [int]$response.StatusCode
+    $apiCode = $null
+    $apiMessage = $null
+    $requestId = $null
+
+    if ($response.Content -is [string] -and $response.Content) {
+        $r = $null
+        # only parse what looks like JSON: errors from a failed parse, even caught ones, show up in the
+        # caller's -ErrorVariable, which would make one API error look like several
+        if ($response.Content -match '^\s*[\{\[]') {
+            try { $r = $response.Content | ConvertFrom-Json -Depth 100 -ErrorAction Stop } catch { $r = $null }
+        }
+        if ($r) {
+            $requestId = $r.id
+            if ($r.errors) {
+                $apiCode = (@($r.errors) | ForEach-Object { $_.code } | Where-Object { $_ }) -join ', '
+                $apiMessage = (@($r.errors) | ForEach-Object { if ($_.message) { $_.message } else { "$_" } }) -join '; '
+            }
+            if (-not $apiCode) { $apiCode = $r.code }
+            if (-not $apiMessage) { $apiMessage = $r.message }
+        }
+        else {
+            $text = $response.Content.Trim()
+            $apiMessage = if ($text.Length -gt 200) { $text.Substring(0, 200) + '...' } else { $text }
+        }
+    }
+
+    $parts = @("$method $uri returned $status $($response.StatusDescription)".Trim())
+    if ($apiCode) { $parts += "code: $apiCode" }
+    if ($apiMessage) { $parts += "message: $apiMessage" }
+    if ($requestId) { $parts += "request id: $requestId" }
+
+    $category = switch ($status) {
+        400 { 'InvalidArgument' }
+        401 { 'AuthenticationError' }
+        403 { 'PermissionDenied' }
+        404 { 'ObjectNotFound' }
+        409 { 'ResourceExists' }
+        422 { 'InvalidData' }
+        429 { 'LimitsExceeded' }
+        default { if ($status -ge 500) { 'ConnectionError' } else { 'NotSpecified' } }
+    }
+
+    return @{
+        Message      = "Sumo API error: " + ($parts -join '. ')
+        ErrorId      = "SumoApi.$status"
+        Category     = $category
+        TargetObject = $response
+    }
+}
+
 
 <#
     .DESCRIPTION
@@ -201,6 +341,20 @@ function getQueryString([hashtable]$form) {
     .PARAMETER keyName
     Many API objects return one top level key containing an array of the actual objects. To simplify later coding we can just return the children of this object. For exmaple 'dashboards'
 
+    .PARAMETER maxRetries
+    How many times to retry a request that was rate limited (HTTP 429), or, for GET/HEAD/PUT/DELETE/OPTIONS only,
+    one that failed with 502/503/504 or a network error. Waits for the Retry-After header if the API sends one,
+    otherwise backs off exponentially (1, 2, 4 ... seconds, max 30). Default: $SumoRetryPolicy.MaxRetries (3). 0 disables retries.
+    POST/PATCH are not retried on 5xx or network errors because the request may already have been applied.
+
+    .NOTES
+    Errors: an HTTP status of 400 or more writes ONE error record (ErrorId 'SumoApi.<status>', with the API's
+    error code and message, and the response as TargetObject) and, for backwards compatibility, still returns
+    the response object. Use -ErrorAction Stop or try/catch to stop on API errors.
+
+    .EXAMPLE
+    try { invoke-sumo -path "dashboards/doesnotexist" -ErrorAction Stop } catch { $_.FullyQualifiedErrorId; $_.TargetObject.StatusCode }
+
     .EXAMPLE
     invoke-sumo -path "content/folders/personal"
 
@@ -223,54 +377,52 @@ function invoke-sumo {
         [parameter()][string] $v = "v2",
         [parameter()][Hashtable] $headers,
         [parameter()][bool]$returnResponse = $false, #,
-        [parameter()][string] $keyName
-  #      [parameter()][string] $filepath
+        [parameter()][string] $keyName,
+        [parameter()][ValidateRange(0, 10)][int] $maxRetries = $script:SumoRetryPolicy.MaxRetries
     )
 
-    if ($session -and $session.endpoint) { 
-        if ($headers) { } else {
-            $headers = @{
-                "content-type" = "application/json";
-                "accept"       = "*/*";
-                "isAdminMode"  = $session.isAdminMode
-            }
-        }
-
-        $uri = (@($session.endpoint, "api/$v", $path) -join "/") -replace '//v', '/v'
-        write-verbose "session: $($session.name) invoke_sumo $uri $method isAdminMode: $($session.isAdminMode)"
-        if ($params) {
-            $qStr = getQueryString($params)
-            $uri += "?" + $qStr
-        }
-
-        Write-Verbose "headers:`n$(Hide-SumoSecrets $headers)"
-        if ($body) {
-            if ($body.gettype().Name -eq "String") {
-                # it's already probably json
-            }
-            else {
-                $contentType = $headers['content-type']
-                if (-not $contentType -or $contentType -match '^application/json') {
-                    $body = $body | ConvertTo-Json -Depth 100 -Compress
-                }
-                else {
-                    Write-Verbose "custom body content passed as is due to content-type: $($headers['content-type'])"
-                }
-            }
-            write-verbose "body: `n$(Hide-SumoSecrets $body)"
-            $response = Invoke-WebRequest -Uri $uri -method $method -WebSession $session.WebSession -Headers $headers -Body $body -SkipHttpErrorCheck
-    
-  #      }
- #       elseif ($filepath) {
- #           $response = Invoke-WebRequest -Uri $uri -method $method -WebSession $session.WebSession -Headers $headers -SkipHttpErrorCheck -OutFile "$filepath"
-
-        } else {
-            $response = Invoke-WebRequest -Uri $uri -method $method -WebSession $session.WebSession -Headers $headers -SkipHttpErrorCheck
-        }
-    }
-    else {
+    if (-not ($session -and $session.endpoint)) {
         throw "you must supply a valid session object to invoke-sumo"
     }
+
+    if (-not $headers) {
+        $headers = @{
+            "content-type" = "application/json";
+            "accept"       = "*/*";
+            "isAdminMode"  = $session.isAdminMode
+        }
+    }
+
+    $uri = (@($session.endpoint, "api/$v", $path) -join "/") -replace '//v', '/v'
+    write-verbose "session: $($session.name) invoke_sumo $uri $method isAdminMode: $($session.isAdminMode)"
+    if ($params) {
+        $qStr = getQueryString($params)
+        $uri += "?" + $qStr
+    }
+
+    Write-Verbose "headers:`n$(Hide-SumoSecrets $headers)"
+    $request = @{
+        Uri                = $uri
+        Method             = $method
+        WebSession         = $session.WebSession
+        Headers            = $headers
+        SkipHttpErrorCheck = $true
+    }
+    if ($body) {
+        if ($body.gettype().Name -ne "String") {
+            $contentType = $headers['content-type']
+            if (-not $contentType -or $contentType -match '^application/json') {
+                $body = $body | ConvertTo-Json -Depth 100 -Compress
+            }
+            else {
+                Write-Verbose "custom body content passed as is due to content-type: $($headers['content-type'])"
+            }
+        }
+        write-verbose "body: `n$(Hide-SumoSecrets $body)"
+        $request['Body'] = $body
+    }
+
+    $response = _InvokeSumoWebRequestWithRetry -request $request -maxRetries $maxRetries
 
     if ($response.Content -is [string]) {
         Write-Verbose "response: $($response.StatusCode) $($response.StatusDescription)`n$(Hide-SumoSecrets $response.Content)"
@@ -279,21 +431,10 @@ function invoke-sumo {
         Write-Verbose "response: $($response.StatusCode) $($response.StatusDescription) ($($response.RawContentLength) bytes non-text content)"
     }
 
-    #if ($response.statuscode -gt 0 -and $returnResponse -ne 1) {
     if ($response.statuscode -gt 399) {
-        Write-Error "invoke-sumo $uri returned: $($response.statuscode) StatusDescription $($response.StatusDescription)" 
-        $r = $response.content | ConvertFrom-Json -Depth 100
-
-        if ($r) {
-
-            if ($r.id) {
-                Write-Error "invoke-sumo error id: $($r.id)"
-            }
-
-            if ($r.errors) {
-                Write-Error "invoke sumo errors: $($r.errors)"
-            }
-        }
+        $errorInfo = _GetSumoApiErrorInfo -response $response -method $method -uri $uri
+        Write-Error @errorInfo
+        # backwards compatibility: callers have always received the response object on error
         return $response
     }
 
@@ -350,21 +491,26 @@ function invoke-sumo {
 
 <#
     .DESCRIPTION
-    Returns a clone of the $to object.
-    
-    with -props and -from 
-    will copy properties from to cloned object
-    
-    with -replace_props, -replace_pattern, -with 
-    Text substitution of properties specified in either regex mode (default) or with -replace_mode 'text' change a text only mode.
-    If the property substitution is for a string property text replace is vs the string value.
-    Otherwise the replace is vs a 'json-ified' string of the object, which is then converted-back from json.
+    Returns a new object: a deep clone of -to (or of -from when -to is not given), optionally with
+    properties copied from -from and with text substitutions applied. The inputs are never modified.
+
+    with -from and -to
+    copies the -props properties that exist on -from onto the clone of -to.
+
+    with -replace_props, -replace_pattern, -with
+    Text substitution of the properties listed, in regex mode (default) or with -replace_mode 'text' a plain text mode.
+    If the property is a string the replace is vs the string value.
+    Otherwise the replace is vs a 'json-ified' string of the property, which is then converted back from json.
 
     .PARAMETER from
-    source object (typically say a dashboard, ource, collector)
+    source object to copy -props from (typically a dashboard, source or collector).
+    If -to is not given, -from is cloned as the base.
 
     .PARAMETER to
-    optional target object to clone from. If none is supplied 'from' is cloned as base.
+    target object to clone as the base of the result.
+
+    .PARAMETER props
+    properties to copy from -from to the clone of -to. Only properties that exist on -from are copied.
 
     .PARAMETER replace_props
     optional: property array in which to replace using replace_pattern and with.
@@ -372,22 +518,22 @@ function invoke-sumo {
     .PARAMETER replace_pattern
     requires replace_props
     pattern of text to replace. if property is string replacement is vs string, if not is vs a 'json-ified' verion of the object.
-    
-    .PARAMETER mode
+
+    .PARAMETER replace_mode
     requires replace_props
-    choose between default regex or string mode
-    
+    'regex' (default) or any other value for plain text mode, e.g. 'text'
+
     .PARAMETER with
     requires replace_props
     text to replace with
 
     .EXAMPLE
-    copy-proppy -from $my_dashboard -replace-props @('title','description') -replace_pattern 'test' -with 'prod'
-    clone the 'from' dasboard object and return a new object with replacements of text in title and description properties.
-    
+    copy-proppy -to $my_dashboard -replace_props @('title','description') -replace_pattern 'test' -with 'prod'
+    clone the dashboard and return a new object with replacements of text in title and description properties.
+
     .EXAMPLE
     copy-proppy -from $resource['source'] -to $resource['source2'] -props @("name")
-    Copies a property 'name' from one source to another, outputting a new object.
+    returns a clone of source2 with the name property copied from source.
 
     .OUTPUTS
     PSCustomObject.
@@ -395,52 +541,53 @@ function invoke-sumo {
 function copy-proppy {
     param (
         [Parameter(Mandatory = $false)] $from,
-        [Parameter(Mandatory = $true)] $to,
+        [Parameter(Mandatory = $false)] $to,
         [Parameter(Mandatory = $false)] $props = @("filters", "manualPrefixRegexp", "defaultDateFormats", "name", "description"),
         [Parameter(Mandatory = $false)] $replace_props = @(),
         [Parameter(Mandatory = $false)] $replace_pattern,
         [Parameter(Mandatory = $false)] $replace_mode = 'regex',
         [Parameter(Mandatory = $false)] $with
-
     )
 
-    #write-verbose ($from | out-string)
-    #write-verbose ($to | out-string )
-    
-    # make a new copy of the object
-    # note $to is optional
-    if ($from -eq $null ) {
-        $from = $to | ConvertTo-Json -Depth 100 | ConvertFrom-Json -Depth 100  
-    } 
+    if ($null -eq $from -and $null -eq $to) {
+        throw "copy-proppy: supply -to (the object to clone) and/or -from"
+    }
 
-    $out = $from | ConvertTo-Json -Depth 10 | ConvertFrom-Json -Depth 10  
+    # deep clone via JSON. -Depth 100 matches the rest of the module: nested objects such as dashboard
+    # panels and layouts are deeper than 10 levels and would otherwise be silently truncated.
+    $base = if ($null -ne $to) { $to } else { $from }
+    $out = $base | ConvertTo-Json -Depth 100 | ConvertFrom-Json -Depth 100
 
-    if ($props -and ( compare-object -DifferenceObject $from -ReferenceObject $to -IncludeEqual) -eq $false ) {
+    # copy properties from -from onto the clone of -to
+    if ($null -ne $from -and $null -ne $to -and $props) {
+        $source = $from | ConvertTo-Json -Depth 100 | ConvertFrom-Json -Depth 100
+        $sourceNames = @($source.PSObject.Properties.Name)
         foreach ($p in $props) {
-            $out.$p = $from.$p
+            if ($p -in $sourceNames) {
+                $out | Add-Member -NotePropertyName $p -NotePropertyValue $source.$p -Force
+            }
         }
     }
-    
+
     # do replacements on properties if requested.
-    if ($from -and $replace_props) {
-        foreach ($p in $replace_props) {
-            if (($out.$p).gettype().name -eq 'String') {
-                if ($replace_mode -eq 'regex') {
-                    $out.$p = ($out.$p) -replace $replace_pattern, $with 
-                }
-                else {
-                    $out.$p = ($out.$p).replace($replace_pattern, $with)
-                }
+    foreach ($p in $replace_props) {
+        if ($null -eq $out.$p) {
+            Write-Verbose "copy-proppy: property '$p' is empty or missing, no replacement done"
+            continue
+        }
+        if ($out.$p -is [string]) {
+            if ($replace_mode -eq 'regex') {
+                $out.$p = ($out.$p) -replace $replace_pattern, $with
             }
             else {
-                Write-Verbose "try json replace on non-string property $p.getenumerator()"
-                if ($replace_mode -eq 'regex') {
-                    $out.$p = (($out.$p | ConvertTo-Json -Depth 100) -replace $replace_pattern, $with ) | convertfrom-json -depth 100
-                }
-                else {
-                    $out.$p = (($out.$p | ConvertTo-Json -Depth 20).replace($replace_pattern, $with) ) | convertfrom-json -depth 100
-                }
+                $out.$p = ($out.$p).replace($replace_pattern, $with)
             }
+        }
+        else {
+            Write-Verbose "copy-proppy: json replace on non-string property $p"
+            $json = $out.$p | ConvertTo-Json -Depth 100
+            $json = if ($replace_mode -eq 'regex') { $json -replace $replace_pattern, $with } else { $json.replace($replace_pattern, $with) }
+            $out.$p = $json | ConvertFrom-Json -Depth 100
         }
     }
 

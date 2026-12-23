@@ -8,3 +8,6 @@ output/*
 .DS_Store
 .DS_Store
 sumo-content-powershell/exports/*
+
+# CI / local test output
+unit-test-results.xml

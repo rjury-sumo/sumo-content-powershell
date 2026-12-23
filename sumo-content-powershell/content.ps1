@@ -173,8 +173,8 @@ function get-ExportContent {
         Write-Verbose "polling id: $id $($job['jobId']). try: $tries of $max_tries"
         $job_state = get-ContentExportJobStatus -job $job['jobId'] -id $id -sumo_session $sumo_session
         Write-Verbose  ($job_state.status)
-        if ($job_state.status -eq 'Success') {
-            
+        # stop on any terminal state, not only Success, so a failed job is reported straight away
+        if ($job_state.status -in @('Success', 'Failed')) {
             break
         }
         else {
@@ -185,7 +185,7 @@ function get-ExportContent {
     if ($job_state.status -eq 'Success') {
         $result = get-ContentExportJobResult -job $job['jobId'] -id $id -sumo_session $sumo_session
     }
-    else { Write-Error 'Job failed or timed out'; }
+    else { Write-Error (_GetSumoJobFailureMessage -what "content export job $($job['jobId']) for content $id" -jobState $job_state -tries $tries) }
     return  $result
 }
 

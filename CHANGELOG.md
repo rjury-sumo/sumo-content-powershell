@@ -1,4 +1,17 @@
 ## UNRELEASED
+### Added
+- invoke-sumo retries rate-limited requests (HTTP 429) for any method, and 502/503/504 or network errors for GET/HEAD/PUT/DELETE/OPTIONS, honouring Retry-After (default 3 retries, backoff 1/2/4s capped at 30s). New `-maxRetries` parameter; `-maxRetries 0` disables.
+- CI: GitHub Actions workflow (PSScriptAnalyzer, unit tests, build check; manual live test run). PSScriptAnalyzerSettings.psd1 shared with VS Code.
+
+### Changed
+- invoke-sumo API errors: one structured error record (ErrorId `SumoApi.<status>`, category, method, URI, API code, message and request id; the response is the TargetObject) instead of up to three plain messages. The response object is still returned, as before.
+- _build.ps1 rewritten: the version only changes with `-Bump`/`-Version`, `_`-prefixed functions are private, UTF-8 output, verification and a test import. The module now correctly exports getArrayIndex, get-epochDate, get-DateStringFromEpoch, get-timeslices and epocvalidation (the manifest listed them with a trailing space, so they were never exported).
+
+### Fixed
+- copy-proppy: `-from` with `-to` returned a clone of `-from`, ignoring `-to`. It now clones `-to` and copies `-props` from `-from`. Objects nested deeper than 10 levels are no longer truncated. `-to` is optional as documented.
+- content export, folder, dashboard report and search job polling stop as soon as the job fails (or is cancelled) and report the API's reason, instead of polling until max tries.
+- Export-DashboardReport no longer calls Pester's `Should` (it failed for anyone without Pester loaded).
+- searchjob: a loop variable named `$error` overwrote PowerShell's automatic `$Error`.
 
 ## 1.0.16 (Dec 23 2026) - security and maintenance
 - security: new-ContentSession now throws on an invalid endpoint instead of continuing and sending credentials to it. Endpoint validation regex tightened (new Resolve-SumoEndpoint).

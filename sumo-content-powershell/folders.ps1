@@ -203,8 +203,8 @@ function get-folderGlobalContent {
         Write-Verbose "polling $jobid try: $tries of $max_tries"
         $job_state = get-folderJobStatus -job $jobid  -type $type -sumo_session $sumo_session
         Write-Verbose  ($job_state.status)
-        if ($job_state.status -eq 'Success') {
-                
+        # stop on any terminal state, not only Success, so a failed job is reported straight away
+        if ($job_state.status -in @('Success', 'Failed')) {
             break
         }
         else {
@@ -215,7 +215,7 @@ function get-folderGlobalContent {
     if ($job_state.status -eq 'Success') {
         $result = get-folderJobResult -job $jobid  -type $type  -sumo_session $sumo_session
     }
-    else { Write-Error 'Job failed or timed out'; return $false }
+    else { Write-Error (_GetSumoJobFailureMessage -what "$type folder job $jobid" -jobState $job_state -tries $tries); return $false }
     Write-Verbose ($result | convertto-json -depth 10)
     if ($type -eq 'global') { return $result } else { return $result }
 }

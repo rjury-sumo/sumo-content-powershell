@@ -408,6 +408,9 @@ function Export-DashboardReport {
                 write-verbose "job: $jobid $($job_state.status) after $($tries * $pollSeconds) seconds."
                 break
             }
+            elseif ($job_state.status -eq 'Failed') {
+                break
+            }
             else {
                 Start-Sleep -Seconds $pollSeconds
             }
@@ -419,7 +422,7 @@ function Export-DashboardReport {
     }   
     Write-Verbose "job poll completed: status: $($job_state.status) jobId: $jobid"
     if ($job_state.status -ne 'Success') {
-        Write-Error "Job failed or timed out for job: $jobid `n $($job_state | out-string) after $($tries * $pollSeconds) seconds." -ErrorAction Stop; 
+        Write-Error "$(_GetSumoJobFailureMessage -what "dashboard report job $jobid" -jobState $job_state -tries $tries)`n$($job_state | out-string)" -ErrorAction Stop; 
         return 
     }
     else {
@@ -427,7 +430,9 @@ function Export-DashboardReport {
     }
     
     $export_result = Get-DashboardReportJobsResultById -jobid $jobid -sumo_session $sumo_session -format $exportFormat
-    $export_result.http_status | Should -Be 200
+    if ($export_result.http_status -ne 200) {
+        Write-Error "dashboard report job $jobid result download returned HTTP $($export_result.http_status)"
+    }
     write-verbose "exported: $($export_result.filepath)"
 
     return $export_result

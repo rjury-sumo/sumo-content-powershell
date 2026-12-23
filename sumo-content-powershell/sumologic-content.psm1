@@ -1,3 +1,8 @@
+# ---------------------------------------------------------------------------------------------
+# GENERATED FILE - do not edit. Edit the .ps1 files in this folder and run ./_build.ps1
+# ---------------------------------------------------------------------------------------------
+
+#region _core.ps1
 <#
     .SYNOPSIS
     Powershell functions to export content from sumologic content and folder apis. https://api.sumologic.com/docs/#tag/contentManagement
@@ -79,6 +84,8 @@ $global:scriptDir = Split-Path -Path $MyInvocation.MyCommand.Definition -Parent
     SumoAPISession. Contains endpoint, Name, isAdminMode and WebSession properties
 #>
 function new-ContentSession() {
+    # the access key arrives as plain text (parameter or SUMO_ACCESS_KEY env var); see BP-25 in docs/dev/best-practice-improvements.md
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingConvertToSecureStringWithPlainText', '', Justification = 'key is supplied as plain text by design until -Credential support (BP-25)')]
     Param(
         [parameter(Mandatory = $false)][string] $endpoint = $env:SUMO_DEPLOYMENT,
         [parameter(Mandatory = $false)][string] $accessid = $env:SUMO_ACCESS_ID,
@@ -168,6 +175,144 @@ function getQueryString([hashtable]$form) {
     $sections -join "&"
 }
 
+# private: error text for an async job (content export, folder, dashboard report, search) that did not
+# succeed. Distinguishes a job the API reported as failed (with its reason) from one that ran out of polls.
+function _GetSumoJobFailureMessage {
+    param([string] $what, $jobState, [int] $tries, [string] $status)
+    if (-not $status) { $status = "$($jobState.status)" }
+    $reason = @($jobState.error.message, $jobState.statusMessage, $jobState.error.code) | Where-Object { $_ } | Select-Object -First 1
+    if ($status -and $status -notmatch '^(InProgress|NOT STARTED|GATHERING RESULTS.*)$') {
+        return "$what ended with status '$status'" + $(if ($reason) { ": $reason" } else { '' })
+    }
+    return "$what timed out after $tries polls (last status: '$status'). Increase the max tries / poll interval parameters."
+}
+
+# Retry settings used by invoke-sumo. Override per call with invoke-sumo -maxRetries.
+$script:SumoRetryPolicy = @{
+    MaxRetries       = 3
+    BaseDelaySeconds = 1
+    MaxDelaySeconds  = 30
+}
+
+# private: seconds to wait before retry number $attempt (1-based).
+# Uses the Retry-After header (seconds or an HTTP date) when present, otherwise exponential backoff with jitter.
+function _GetSumoRetryDelay {
+    param($response, [int] $attempt)
+    $policy = $script:SumoRetryPolicy
+    $delay = $null
+
+    if ($response -and $response.Headers -and $response.Headers.ContainsKey('Retry-After')) {
+        $retryAfter = "$(@($response.Headers['Retry-After'])[0])".Trim()
+        $seconds = 0
+        $date = [datetimeoffset]::MinValue
+        if ([int]::TryParse($retryAfter, [ref]$seconds)) {
+            $delay = $seconds
+        }
+        elseif ([datetimeoffset]::TryParse($retryAfter, [ref]$date)) {
+            $delay = ($date - [datetimeoffset]::UtcNow).TotalSeconds
+        }
+    }
+
+    if ($null -eq $delay) {
+        $base = $policy.BaseDelaySeconds * [math]::Pow(2, $attempt - 1)
+        $delay = $base + (Get-Random -Minimum 0.0 -Maximum ([math]::Max($policy.BaseDelaySeconds, 0.001) * 0.25))
+    }
+    return [math]::Min([math]::Max($delay, 0), $policy.MaxDelaySeconds)
+}
+
+# private: sends the request, retrying rate limits (429) for any method, and 502/503/504 or network errors
+# for idempotent methods only. Returns the final response, or $null after writing the error for a network
+# failure (the same outcome as before retries were added).
+function _InvokeSumoWebRequestWithRetry {
+    param([hashtable] $request, [int] $maxRetries)
+    $idempotent = "$($request.Method)".ToUpper() -in @('GET', 'HEAD', 'PUT', 'DELETE', 'OPTIONS')
+    $attempt = 0
+
+    while ($true) {
+        $response = $null
+        $networkError = $null
+        try {
+            $response = Invoke-WebRequest @request
+        }
+        catch {
+            $networkError = $_
+        }
+
+        $retryable = if ($networkError) { $idempotent }
+        else { $response.StatusCode -eq 429 -or ($idempotent -and $response.StatusCode -in @(502, 503, 504)) }
+
+        if (-not $retryable -or $attempt -ge $maxRetries) {
+            if ($networkError) {
+                Write-Error -ErrorRecord $networkError
+                return $null
+            }
+            return $response
+        }
+
+        $attempt++
+        $delay = _GetSumoRetryDelay -response $response -attempt $attempt
+        $reason = if ($networkError) { "network error: $($networkError.Exception.Message)" } else { "HTTP $($response.StatusCode)" }
+        Write-Verbose ("retry {0} of {1} for {2} {3} after {4}; waiting {5:N1}s" -f $attempt, $maxRetries, $request.Method, $request.Uri, $reason, $delay)
+        Start-Sleep -Milliseconds ([int]($delay * 1000))
+    }
+}
+
+# private: builds Write-Error parameters for an HTTP error response, so invoke-sumo can write ONE structured
+# error record. Handles both Sumo error formats: { id, code, message } and { id, errors: [ { code, message } ] },
+# and non JSON bodies (e.g. an HTML 502 page from a proxy).
+function _GetSumoApiErrorInfo {
+    param($response, [string] $method, [string] $uri)
+    $status = [int]$response.StatusCode
+    $apiCode = $null
+    $apiMessage = $null
+    $requestId = $null
+
+    if ($response.Content -is [string] -and $response.Content) {
+        $r = $null
+        # only parse what looks like JSON: errors from a failed parse, even caught ones, show up in the
+        # caller's -ErrorVariable, which would make one API error look like several
+        if ($response.Content -match '^\s*[\{\[]') {
+            try { $r = $response.Content | ConvertFrom-Json -Depth 100 -ErrorAction Stop } catch { $r = $null }
+        }
+        if ($r) {
+            $requestId = $r.id
+            if ($r.errors) {
+                $apiCode = (@($r.errors) | ForEach-Object { $_.code } | Where-Object { $_ }) -join ', '
+                $apiMessage = (@($r.errors) | ForEach-Object { if ($_.message) { $_.message } else { "$_" } }) -join '; '
+            }
+            if (-not $apiCode) { $apiCode = $r.code }
+            if (-not $apiMessage) { $apiMessage = $r.message }
+        }
+        else {
+            $text = $response.Content.Trim()
+            $apiMessage = if ($text.Length -gt 200) { $text.Substring(0, 200) + '...' } else { $text }
+        }
+    }
+
+    $parts = @("$method $uri returned $status $($response.StatusDescription)".Trim())
+    if ($apiCode) { $parts += "code: $apiCode" }
+    if ($apiMessage) { $parts += "message: $apiMessage" }
+    if ($requestId) { $parts += "request id: $requestId" }
+
+    $category = switch ($status) {
+        400 { 'InvalidArgument' }
+        401 { 'AuthenticationError' }
+        403 { 'PermissionDenied' }
+        404 { 'ObjectNotFound' }
+        409 { 'ResourceExists' }
+        422 { 'InvalidData' }
+        429 { 'LimitsExceeded' }
+        default { if ($status -ge 500) { 'ConnectionError' } else { 'NotSpecified' } }
+    }
+
+    return @{
+        Message      = "Sumo API error: " + ($parts -join '. ')
+        ErrorId      = "SumoApi.$status"
+        Category     = $category
+        TargetObject = $response
+    }
+}
+
 
 <#
     .DESCRIPTION
@@ -201,6 +346,20 @@ function getQueryString([hashtable]$form) {
     .PARAMETER keyName
     Many API objects return one top level key containing an array of the actual objects. To simplify later coding we can just return the children of this object. For exmaple 'dashboards'
 
+    .PARAMETER maxRetries
+    How many times to retry a request that was rate limited (HTTP 429), or, for GET/HEAD/PUT/DELETE/OPTIONS only,
+    one that failed with 502/503/504 or a network error. Waits for the Retry-After header if the API sends one,
+    otherwise backs off exponentially (1, 2, 4 ... seconds, max 30). Default: $SumoRetryPolicy.MaxRetries (3). 0 disables retries.
+    POST/PATCH are not retried on 5xx or network errors because the request may already have been applied.
+
+    .NOTES
+    Errors: an HTTP status of 400 or more writes ONE error record (ErrorId 'SumoApi.<status>', with the API's
+    error code and message, and the response as TargetObject) and, for backwards compatibility, still returns
+    the response object. Use -ErrorAction Stop or try/catch to stop on API errors.
+
+    .EXAMPLE
+    try { invoke-sumo -path "dashboards/doesnotexist" -ErrorAction Stop } catch { $_.FullyQualifiedErrorId; $_.TargetObject.StatusCode }
+
     .EXAMPLE
     invoke-sumo -path "content/folders/personal"
 
@@ -223,54 +382,52 @@ function invoke-sumo {
         [parameter()][string] $v = "v2",
         [parameter()][Hashtable] $headers,
         [parameter()][bool]$returnResponse = $false, #,
-        [parameter()][string] $keyName
-  #      [parameter()][string] $filepath
+        [parameter()][string] $keyName,
+        [parameter()][ValidateRange(0, 10)][int] $maxRetries = $script:SumoRetryPolicy.MaxRetries
     )
 
-    if ($session -and $session.endpoint) { 
-        if ($headers) { } else {
-            $headers = @{
-                "content-type" = "application/json";
-                "accept"       = "*/*";
-                "isAdminMode"  = $session.isAdminMode
-            }
-        }
-
-        $uri = (@($session.endpoint, "api/$v", $path) -join "/") -replace '//v', '/v'
-        write-verbose "session: $($session.name) invoke_sumo $uri $method isAdminMode: $($session.isAdminMode)"
-        if ($params) {
-            $qStr = getQueryString($params)
-            $uri += "?" + $qStr
-        }
-
-        Write-Verbose "headers:`n$(Hide-SumoSecrets $headers)"
-        if ($body) {
-            if ($body.gettype().Name -eq "String") {
-                # it's already probably json
-            }
-            else {
-                $contentType = $headers['content-type']
-                if (-not $contentType -or $contentType -match '^application/json') {
-                    $body = $body | ConvertTo-Json -Depth 100 -Compress
-                }
-                else {
-                    Write-Verbose "custom body content passed as is due to content-type: $($headers['content-type'])"
-                }
-            }
-            write-verbose "body: `n$(Hide-SumoSecrets $body)"
-            $response = Invoke-WebRequest -Uri $uri -method $method -WebSession $session.WebSession -Headers $headers -Body $body -SkipHttpErrorCheck
-    
-  #      }
- #       elseif ($filepath) {
- #           $response = Invoke-WebRequest -Uri $uri -method $method -WebSession $session.WebSession -Headers $headers -SkipHttpErrorCheck -OutFile "$filepath"
-
-        } else {
-            $response = Invoke-WebRequest -Uri $uri -method $method -WebSession $session.WebSession -Headers $headers -SkipHttpErrorCheck
-        }
-    }
-    else {
+    if (-not ($session -and $session.endpoint)) {
         throw "you must supply a valid session object to invoke-sumo"
     }
+
+    if (-not $headers) {
+        $headers = @{
+            "content-type" = "application/json";
+            "accept"       = "*/*";
+            "isAdminMode"  = $session.isAdminMode
+        }
+    }
+
+    $uri = (@($session.endpoint, "api/$v", $path) -join "/") -replace '//v', '/v'
+    write-verbose "session: $($session.name) invoke_sumo $uri $method isAdminMode: $($session.isAdminMode)"
+    if ($params) {
+        $qStr = getQueryString($params)
+        $uri += "?" + $qStr
+    }
+
+    Write-Verbose "headers:`n$(Hide-SumoSecrets $headers)"
+    $request = @{
+        Uri                = $uri
+        Method             = $method
+        WebSession         = $session.WebSession
+        Headers            = $headers
+        SkipHttpErrorCheck = $true
+    }
+    if ($body) {
+        if ($body.gettype().Name -ne "String") {
+            $contentType = $headers['content-type']
+            if (-not $contentType -or $contentType -match '^application/json') {
+                $body = $body | ConvertTo-Json -Depth 100 -Compress
+            }
+            else {
+                Write-Verbose "custom body content passed as is due to content-type: $($headers['content-type'])"
+            }
+        }
+        write-verbose "body: `n$(Hide-SumoSecrets $body)"
+        $request['Body'] = $body
+    }
+
+    $response = _InvokeSumoWebRequestWithRetry -request $request -maxRetries $maxRetries
 
     if ($response.Content -is [string]) {
         Write-Verbose "response: $($response.StatusCode) $($response.StatusDescription)`n$(Hide-SumoSecrets $response.Content)"
@@ -279,21 +436,10 @@ function invoke-sumo {
         Write-Verbose "response: $($response.StatusCode) $($response.StatusDescription) ($($response.RawContentLength) bytes non-text content)"
     }
 
-    #if ($response.statuscode -gt 0 -and $returnResponse -ne 1) {
     if ($response.statuscode -gt 399) {
-        Write-Error "invoke-sumo $uri returned: $($response.statuscode) StatusDescription $($response.StatusDescription)" 
-        $r = $response.content | ConvertFrom-Json -Depth 100
-
-        if ($r) {
-
-            if ($r.id) {
-                Write-Error "invoke-sumo error id: $($r.id)"
-            }
-
-            if ($r.errors) {
-                Write-Error "invoke sumo errors: $($r.errors)"
-            }
-        }
+        $errorInfo = _GetSumoApiErrorInfo -response $response -method $method -uri $uri
+        Write-Error @errorInfo
+        # backwards compatibility: callers have always received the response object on error
         return $response
     }
 
@@ -350,21 +496,26 @@ function invoke-sumo {
 
 <#
     .DESCRIPTION
-    Returns a clone of the $to object.
-    
-    with -props and -from 
-    will copy properties from to cloned object
-    
-    with -replace_props, -replace_pattern, -with 
-    Text substitution of properties specified in either regex mode (default) or with -replace_mode 'text' change a text only mode.
-    If the property substitution is for a string property text replace is vs the string value.
-    Otherwise the replace is vs a 'json-ified' string of the object, which is then converted-back from json.
+    Returns a new object: a deep clone of -to (or of -from when -to is not given), optionally with
+    properties copied from -from and with text substitutions applied. The inputs are never modified.
+
+    with -from and -to
+    copies the -props properties that exist on -from onto the clone of -to.
+
+    with -replace_props, -replace_pattern, -with
+    Text substitution of the properties listed, in regex mode (default) or with -replace_mode 'text' a plain text mode.
+    If the property is a string the replace is vs the string value.
+    Otherwise the replace is vs a 'json-ified' string of the property, which is then converted back from json.
 
     .PARAMETER from
-    source object (typically say a dashboard, ource, collector)
+    source object to copy -props from (typically a dashboard, source or collector).
+    If -to is not given, -from is cloned as the base.
 
     .PARAMETER to
-    optional target object to clone from. If none is supplied 'from' is cloned as base.
+    target object to clone as the base of the result.
+
+    .PARAMETER props
+    properties to copy from -from to the clone of -to. Only properties that exist on -from are copied.
 
     .PARAMETER replace_props
     optional: property array in which to replace using replace_pattern and with.
@@ -372,22 +523,22 @@ function invoke-sumo {
     .PARAMETER replace_pattern
     requires replace_props
     pattern of text to replace. if property is string replacement is vs string, if not is vs a 'json-ified' verion of the object.
-    
-    .PARAMETER mode
+
+    .PARAMETER replace_mode
     requires replace_props
-    choose between default regex or string mode
-    
+    'regex' (default) or any other value for plain text mode, e.g. 'text'
+
     .PARAMETER with
     requires replace_props
     text to replace with
 
     .EXAMPLE
-    copy-proppy -from $my_dashboard -replace-props @('title','description') -replace_pattern 'test' -with 'prod'
-    clone the 'from' dasboard object and return a new object with replacements of text in title and description properties.
-    
+    copy-proppy -to $my_dashboard -replace_props @('title','description') -replace_pattern 'test' -with 'prod'
+    clone the dashboard and return a new object with replacements of text in title and description properties.
+
     .EXAMPLE
     copy-proppy -from $resource['source'] -to $resource['source2'] -props @("name")
-    Copies a property 'name' from one source to another, outputting a new object.
+    returns a clone of source2 with the name property copied from source.
 
     .OUTPUTS
     PSCustomObject.
@@ -395,52 +546,53 @@ function invoke-sumo {
 function copy-proppy {
     param (
         [Parameter(Mandatory = $false)] $from,
-        [Parameter(Mandatory = $true)] $to,
+        [Parameter(Mandatory = $false)] $to,
         [Parameter(Mandatory = $false)] $props = @("filters", "manualPrefixRegexp", "defaultDateFormats", "name", "description"),
         [Parameter(Mandatory = $false)] $replace_props = @(),
         [Parameter(Mandatory = $false)] $replace_pattern,
         [Parameter(Mandatory = $false)] $replace_mode = 'regex',
         [Parameter(Mandatory = $false)] $with
-
     )
 
-    #write-verbose ($from | out-string)
-    #write-verbose ($to | out-string )
-    
-    # make a new copy of the object
-    # note $to is optional
-    if ($from -eq $null ) {
-        $from = $to | ConvertTo-Json -Depth 100 | ConvertFrom-Json -Depth 100  
-    } 
+    if ($null -eq $from -and $null -eq $to) {
+        throw "copy-proppy: supply -to (the object to clone) and/or -from"
+    }
 
-    $out = $from | ConvertTo-Json -Depth 10 | ConvertFrom-Json -Depth 10  
+    # deep clone via JSON. -Depth 100 matches the rest of the module: nested objects such as dashboard
+    # panels and layouts are deeper than 10 levels and would otherwise be silently truncated.
+    $base = if ($null -ne $to) { $to } else { $from }
+    $out = $base | ConvertTo-Json -Depth 100 | ConvertFrom-Json -Depth 100
 
-    if ($props -and ( compare-object -DifferenceObject $from -ReferenceObject $to -IncludeEqual) -eq $false ) {
+    # copy properties from -from onto the clone of -to
+    if ($null -ne $from -and $null -ne $to -and $props) {
+        $source = $from | ConvertTo-Json -Depth 100 | ConvertFrom-Json -Depth 100
+        $sourceNames = @($source.PSObject.Properties.Name)
         foreach ($p in $props) {
-            $out.$p = $from.$p
+            if ($p -in $sourceNames) {
+                $out | Add-Member -NotePropertyName $p -NotePropertyValue $source.$p -Force
+            }
         }
     }
-    
+
     # do replacements on properties if requested.
-    if ($from -and $replace_props) {
-        foreach ($p in $replace_props) {
-            if (($out.$p).gettype().name -eq 'String') {
-                if ($replace_mode -eq 'regex') {
-                    $out.$p = ($out.$p) -replace $replace_pattern, $with 
-                }
-                else {
-                    $out.$p = ($out.$p).replace($replace_pattern, $with)
-                }
+    foreach ($p in $replace_props) {
+        if ($null -eq $out.$p) {
+            Write-Verbose "copy-proppy: property '$p' is empty or missing, no replacement done"
+            continue
+        }
+        if ($out.$p -is [string]) {
+            if ($replace_mode -eq 'regex') {
+                $out.$p = ($out.$p) -replace $replace_pattern, $with
             }
             else {
-                Write-Verbose "try json replace on non-string property $p.getenumerator()"
-                if ($replace_mode -eq 'regex') {
-                    $out.$p = (($out.$p | ConvertTo-Json -Depth 100) -replace $replace_pattern, $with ) | convertfrom-json -depth 100
-                }
-                else {
-                    $out.$p = (($out.$p | ConvertTo-Json -Depth 20).replace($replace_pattern, $with) ) | convertfrom-json -depth 100
-                }
+                $out.$p = ($out.$p).replace($replace_pattern, $with)
             }
+        }
+        else {
+            Write-Verbose "copy-proppy: json replace on non-string property $p"
+            $json = $out.$p | ConvertTo-Json -Depth 100
+            $json = if ($replace_mode -eq 'regex') { $json -replace $replace_pattern, $with } else { $json.replace($replace_pattern, $with) }
+            $out.$p = $json | ConvertFrom-Json -Depth 100
         }
     }
 
@@ -540,8 +692,9 @@ function batchReplace {
     $out = $json | ConvertFrom-Json -Depth 100
     return $out
 }
+#endregion _core.ps1
 
-######################################################### accesskeys.ps1 functions ##############################################################
+#region accesskeys.ps1
 # auto generated by srcgen accessKeys 11/17/2020 2:22:04 PM 
 
 
@@ -660,10 +813,9 @@ function Get-AccessKey {
      )
      return (invoke-sumo -path "accessKeys/$id" -method PUT -session $sumo_session -v 'v1' -body $body )
  }
- 
- 
+#endregion accesskeys.ps1
 
-######################################################### account.ps1 functions ##############################################################
+#region account.ps1
 <#
     .DESCRIPTION
     /v1/account/status,get
@@ -821,8 +973,9 @@ function Get-AccountUsageReportJobStatus {
         return (invoke-sumo -path "account/usage/report/$jobId/status" -method GET -session $sumo_session -v 'v1')
 
  }
+#endregion account.ps1
 
-######################################################### apps.ps1 functions ##############################################################
+#region apps.ps1
 # auto generated by srcgen apps 11/17/2020 2:22:04 PM 
 
 
@@ -1012,14 +1165,9 @@ function Install-SumoApp {
     Write-Verbose ($appDefinition |ConvertTo-Json)
     return (invoke-sumo -path "apps/$uuid/install" -method POST -session $sumo_session -v 'v1' -body $appDefinition )
 }
- 
- 
- 
- 
+#endregion apps.ps1
 
-######################################################### archive.ps1 functions ##############################################################
-
-######################################################### collectors.ps1 functions ##############################################################
+#region collectors.ps1
 <#
     .DESCRIPTION
     get /v1/collectors
@@ -1102,8 +1250,9 @@ function get-collectorByName {
     $encodedName = [System.Web.HttpUtility]::UrlEncode($name) 
     return (invoke-sumo -path "collectors/name/$encodedName/" -session $sumo_session -v $v )
 }
+#endregion collectors.ps1
 
-######################################################### connections.ps1 functions ##############################################################
+#region connections.ps1
 # auto generated by srcgen connections 11/17/2020 2:22:04 PM 
 
 
@@ -1252,10 +1401,9 @@ function Get-Connections {
      )
      return (invoke-sumo -path "connections/$id" -method PUT -session $sumo_session -v 'v1' -body $body )
  }
- 
- 
+#endregion connections.ps1
 
-######################################################### content.ps1 functions ##############################################################
+#region content.ps1
 
 <#
     .DESCRIPTION
@@ -1431,8 +1579,8 @@ function get-ExportContent {
         Write-Verbose "polling id: $id $($job['jobId']). try: $tries of $max_tries"
         $job_state = get-ContentExportJobStatus -job $job['jobId'] -id $id -sumo_session $sumo_session
         Write-Verbose  ($job_state.status)
-        if ($job_state.status -eq 'Success') {
-            
+        # stop on any terminal state, not only Success, so a failed job is reported straight away
+        if ($job_state.status -in @('Success', 'Failed')) {
             break
         }
         else {
@@ -1443,7 +1591,7 @@ function get-ExportContent {
     if ($job_state.status -eq 'Success') {
         $result = get-ContentExportJobResult -job $job['jobId'] -id $id -sumo_session $sumo_session
     }
-    else { Write-Error 'Job failed or timed out'; }
+    else { Write-Error (_GetSumoJobFailureMessage -what "content export job $($job['jobId']) for content $id" -jobState $job_state -tries $tries) }
     return  $result
 }
 
@@ -1649,11 +1797,9 @@ function Set-ContentFoldersById {
      )
      return (invoke-sumo -path "content/folders/$id" -method PUT -session $sumo_session -v 'v2' -body $body )
  }
- 
+#endregion content.ps1
 
- 
-
-######################################################### dashboards.ps1 functions ##############################################################
+#region dashboards.ps1
 
 
 <#
@@ -2064,6 +2210,9 @@ function Export-DashboardReport {
                 write-verbose "job: $jobid $($job_state.status) after $($tries * $pollSeconds) seconds."
                 break
             }
+            elseif ($job_state.status -eq 'Failed') {
+                break
+            }
             else {
                 Start-Sleep -Seconds $pollSeconds
             }
@@ -2075,7 +2224,7 @@ function Export-DashboardReport {
     }   
     Write-Verbose "job poll completed: status: $($job_state.status) jobId: $jobid"
     if ($job_state.status -ne 'Success') {
-        Write-Error "Job failed or timed out for job: $jobid `n $($job_state | out-string) after $($tries * $pollSeconds) seconds." -ErrorAction Stop; 
+        Write-Error "$(_GetSumoJobFailureMessage -what "dashboard report job $jobid" -jobState $job_state -tries $tries)`n$($job_state | out-string)" -ErrorAction Stop; 
         return 
     }
     else {
@@ -2083,14 +2232,17 @@ function Export-DashboardReport {
     }
     
     $export_result = Get-DashboardReportJobsResultById -jobid $jobid -sumo_session $sumo_session -format $exportFormat
-    $export_result.http_status | Should -Be 200
+    if ($export_result.http_status -ne 200) {
+        Write-Error "dashboard report job $jobid result download returned HTTP $($export_result.http_status)"
+    }
     write-verbose "exported: $($export_result.filepath)"
 
     return $export_result
     
 }
+#endregion dashboards.ps1
 
-######################################################### fieldextrationrules.ps1 functions ##############################################################
+#region fieldextrationrules.ps1
 # auto generated by srcgen extractionRules 11/17/2020 2:22:05 PM 
 
 
@@ -2229,10 +2381,9 @@ function Get-ExtractionRules {
      )
      return (invoke-sumo -path "extractionRules/$id" -method PUT -session $sumo_session -v 'v1' -body $body )
  }
- 
- 
+#endregion fieldextrationrules.ps1
 
-######################################################### fields.ps1 functions ##############################################################
+#region fields.ps1
 # auto generated by srcgen fields 11/16/2020 5:28:46 PM 
 
 
@@ -2463,10 +2614,9 @@ function Get-Fields {
      )
      return (invoke-sumo -path "fields/$id/enable" -method PUT -session $sumo_session -v 'v1' -body ($body | ConvertTo-Json -depth 10) )
  }
- 
- 
+#endregion fields.ps1
 
-######################################################### folders.ps1 functions ##############################################################
+#region folders.ps1
 <#
     .DESCRIPTION
     get /v2/content/folders/{id}
@@ -2672,8 +2822,8 @@ function get-folderGlobalContent {
         Write-Verbose "polling $jobid try: $tries of $max_tries"
         $job_state = get-folderJobStatus -job $jobid  -type $type -sumo_session $sumo_session
         Write-Verbose  ($job_state.status)
-        if ($job_state.status -eq 'Success') {
-                
+        # stop on any terminal state, not only Success, so a failed job is reported straight away
+        if ($job_state.status -in @('Success', 'Failed')) {
             break
         }
         else {
@@ -2684,7 +2834,7 @@ function get-folderGlobalContent {
     if ($job_state.status -eq 'Success') {
         $result = get-folderJobResult -job $jobid  -type $type  -sumo_session $sumo_session
     }
-    else { Write-Error 'Job failed or timed out'; return $false }
+    else { Write-Error (_GetSumoJobFailureMessage -what "$type folder job $jobid" -jobState $job_state -tries $tries); return $false }
     Write-Verbose ($result | convertto-json -depth 10)
     if ($type -eq 'global') { return $result } else { return $result }
 }
@@ -2726,8 +2876,9 @@ function new-folder {
     return invoke-sumo -path "content/folders" -method 'POST' -session $sumo_session -Body $body 
 
 }
+#endregion folders.ps1
 
-######################################################### healthevents.ps1 functions ##############################################################
+#region healthevents.ps1
 # auto generated by srcgen healthEvents 11/17/2020 2:22:05 PM 
 # modified nov 20 with custom code for query strings.
 
@@ -2809,10 +2960,9 @@ function Get-HealthEventResources {
 
     return (invoke-sumo -path "healthEvents/resources" -method POST -session $sumo_session -v 'v1' -body $body -params $params)
 }
- 
- 
+#endregion healthevents.ps1
 
-######################################################### hierarchies.ps1 functions ##############################################################
+#region hierarchies.ps1
 # entities/hierarchies API
 
 <#
@@ -2887,10 +3037,9 @@ function Get-hierarchyById {
     )
     return (invoke-sumo -path "entities/hierarchies/$id" -method GET -session $sumo_session -v 'v1')
 }
- 
- 
+#endregion hierarchies.ps1
 
-######################################################### ingestbudgets.ps1 functions ##############################################################
+#region ingestbudgets.ps1
 # auto generated by srcgen ingestBudgets 11/20/2020 9:17:49 AM 
 # custom code added for query strings nov 20
 
@@ -3301,10 +3450,9 @@ function Reset-IngestBudgetv2UsageResetById {
     )
     return (invoke-sumo -path "ingestBudgets/$id/usage/reset" -method POST -session $sumo_session -v 'v2'  )
 }
- 
- 
+#endregion ingestbudgets.ps1
 
-######################################################### logssearchestimatedusage.ps1 functions ##############################################################
+#region logssearchestimatedusage.ps1
 
 function Get-LogSearchesEstimatedUsage {
 
@@ -3314,10 +3462,9 @@ function Get-LogSearchesEstimatedUsage {
      )
      return (invoke-sumo -path "logSearches/estimatedUsage" -method POST -session $sumo_session -v 'v1' -body $body )
  }
- 
- 
+#endregion logssearchestimatedusage.ps1
 
-######################################################### lookuptables.ps1 functions ##############################################################
+#region lookuptables.ps1
 # auto generated by srcgen lookupTables 11/20/2020 9:17:48 AM 
 # much custom coding in here too
 
@@ -3639,10 +3786,9 @@ function Set-LookupTableFromCsv {
 
     return (invoke-sumo -path "lookupTables/$id/upload" -method POST -session $sumo_session -v 'v1' -body $multipartContent['multipartBody'] -params $params -headers $customheaders)
 }
- 
- 
+#endregion lookuptables.ps1
 
-######################################################### metricalertmonitors.ps1 functions ##############################################################
+#region metricalertmonitors.ps1
 # auto generated by srcgen metricsAlertMonitors 11/20/2020 9:17:48 AM 
 # WARNING this code is auto generated and not tested yet.
 
@@ -3821,10 +3967,9 @@ function Get-MetricsAlertMonitors {
      )
      return (invoke-sumo -path "metricsAlertMonitors/$id/unmute" -method POST -session $sumo_session -v 'v1' -body $body )
  }
- 
- 
+#endregion metricalertmonitors.ps1
 
-######################################################### metricsearch.ps1 functions ##############################################################
+#region metricsearch.ps1
 # auto generated by srcgen metricsSearches 11/20/2020 9:17:48 AM 
 
 
@@ -3927,10 +4072,9 @@ function New-MetricsSearch {
      )
      return (invoke-sumo -path "metricsSearches/$id" -method PUT -session $sumo_session -v 'v1' -body $body )
  }
- 
- 
+#endregion metricsearch.ps1
 
-######################################################### monitors.ps1 functions ##############################################################
+#region monitors.ps1
 # auto generated by srcgen monitors 11/20/2020 9:17:48 AM 
 # signifigant custom non apigen in this file!
 
@@ -4311,10 +4455,245 @@ function New-MetricsSearch {
      )
      return (invoke-sumo -path "monitors/$parentId/import" -method POST -session $sumo_session -v 'v1' -body $body )
  }
- 
- 
+#endregion monitors.ps1
 
-######################################################### partitions.ps1 functions ##############################################################
+#region oauth.ps1
+# OAuth Management (Beta) cmdlets
+# NOTE: These are Beta APIs - paths and schemas may change.
+# Assumed base path: /v1/oauthScopes, /v1/oauthClients, /v1/oauthConsents
+
+
+<#
+    .DESCRIPTION
+    /v1/oauthScopes,get - List available OAuth scopes (Beta)
+
+    .PARAMETER sumo_session
+    Specify a session, defaults to $sumo_session
+
+    .OUTPUTS
+    PSCustomObject.
+#>
+function Get-OAuthScopes {
+    Param(
+        [parameter()][SumoAPISession]$sumo_session = $sumo_session
+    )
+    return (invoke-sumo -path "oauthScopes" -method GET -session $sumo_session -v 'v1')
+}
+
+
+<#
+    .DESCRIPTION
+    /v1/oauthClients,get - List OAuth clients (Beta)
+
+    .PARAMETER sumo_session
+    Specify a session, defaults to $sumo_session
+
+    .PARAMETER limit
+    Max number of results to return. Defaults to 100.
+
+    .PARAMETER token
+    Continuation token for paginating through results.
+
+    .OUTPUTS
+    PSCustomObject.
+#>
+function Get-OAuthClients {
+    Param(
+        [parameter()][SumoAPISession]$sumo_session = $sumo_session,
+        [parameter()][int]$limit = 100,
+        [parameter()][string]$token
+    )
+    $params = @{'limit' = $limit }
+    if ($token) { $params['token'] = $token }
+    return (invoke-sumo -path "oauthClients" -method GET -session $sumo_session -v 'v1' -params $params)
+}
+
+
+<#
+    .DESCRIPTION
+    /v1/oauthClients/{clientId},get - Get an OAuth client by ID (Beta)
+
+    .PARAMETER sumo_session
+    Specify a session, defaults to $sumo_session
+
+    .PARAMETER id
+    The OAuth client ID.
+
+    .OUTPUTS
+    PSCustomObject.
+#>
+function Get-OAuthClientById {
+    Param(
+        [parameter()][SumoAPISession]$sumo_session = $sumo_session,
+        [parameter(mandatory = $True)]$id
+    )
+    return (invoke-sumo -path "oauthClients/$id" -method GET -session $sumo_session -v 'v1')
+}
+
+
+<#
+    .DESCRIPTION
+    /v1/oauthClients,post - Create an OAuth client (Beta)
+
+    .PARAMETER sumo_session
+    Specify a session, defaults to $sumo_session
+
+    .PARAMETER body
+    PSCustomObject body for post. Expected fields:
+      name        (string, required) - Display name of the OAuth client.
+      description (string)           - Description of the OAuth client.
+      redirectUris (string[])        - Allowed redirect URIs.
+      oauthScopes  (string[])        - List of OAuth scope identifiers to grant.
+
+    .OUTPUTS
+    PSCustomObject.
+#>
+function New-OAuthClient {
+    Param(
+        [parameter()][SumoAPISession]$sumo_session = $sumo_session,
+        [parameter(mandatory = $True)]$body
+    )
+    return (invoke-sumo -path "oauthClients" -method POST -session $sumo_session -v 'v1' -body $body)
+}
+
+
+<#
+    .DESCRIPTION
+    /v1/oauthClients/{clientId},put - Update an OAuth client (Beta)
+
+    .PARAMETER sumo_session
+    Specify a session, defaults to $sumo_session
+
+    .PARAMETER id
+    The OAuth client ID.
+
+    .PARAMETER body
+    PSCustomObject body for put. Expected fields:
+      name         (string)   - Display name of the OAuth client.
+      description  (string)   - Description of the OAuth client.
+      redirectUris (string[]) - Allowed redirect URIs.
+      oauthScopes  (string[]) - List of OAuth scope identifiers to grant.
+
+    .OUTPUTS
+    PSCustomObject.
+#>
+function Set-OAuthClientById {
+    Param(
+        [parameter()][SumoAPISession]$sumo_session = $sumo_session,
+        [parameter(mandatory = $True)]$id,
+        [parameter(mandatory = $True)]$body
+    )
+    return (invoke-sumo -path "oauthClients/$id" -method PUT -session $sumo_session -v 'v1' -body $body)
+}
+
+
+<#
+    .DESCRIPTION
+    /v1/oauthClients/{clientId},delete - Delete an OAuth client (Beta)
+
+    .PARAMETER sumo_session
+    Specify a session, defaults to $sumo_session
+
+    .PARAMETER id
+    The OAuth client ID to delete.
+
+    .OUTPUTS
+    PSCustomObject.
+#>
+function Remove-OAuthClientById {
+    Param(
+        [parameter()][SumoAPISession]$sumo_session = $sumo_session,
+        [parameter(mandatory = $True)]$id
+    )
+    return (invoke-sumo -path "oauthClients/$id" -method DELETE -session $sumo_session -v 'v1')
+}
+
+
+<#
+    .DESCRIPTION
+    /v1/oauthClients/{clientId}/secret/rotate,post - Rotate the client secret for an OAuth client (Beta)
+
+    Returns a new client secret. The previous secret is immediately invalidated.
+
+    .PARAMETER sumo_session
+    Specify a session, defaults to $sumo_session
+
+    .PARAMETER id
+    The OAuth client ID whose secret will be rotated.
+
+    .OUTPUTS
+    PSCustomObject. Contains the new clientSecret.
+#>
+function Reset-OAuthClientSecretById {
+    Param(
+        [parameter()][SumoAPISession]$sumo_session = $sumo_session,
+        [parameter(mandatory = $True)]$id
+    )
+    return (invoke-sumo -path "oauthClients/$id/secret/rotate" -method POST -session $sumo_session -v 'v1')
+}
+
+
+<#
+    .DESCRIPTION
+    /v1/oauthConsents,get - List OAuth consents (Beta)
+
+    .PARAMETER sumo_session
+    Specify a session, defaults to $sumo_session
+
+    .PARAMETER clientId
+    Filter consents by OAuth client ID.
+
+    .PARAMETER userId
+    Filter consents by user ID.
+
+    .PARAMETER limit
+    Max number of results to return. Defaults to 100.
+
+    .PARAMETER token
+    Continuation token for paginating through results.
+
+    .OUTPUTS
+    PSCustomObject.
+#>
+function Get-OAuthConsents {
+    Param(
+        [parameter()][SumoAPISession]$sumo_session = $sumo_session,
+        [parameter()][string]$clientId,
+        [parameter()][string]$userId,
+        [parameter()][int]$limit = 100,
+        [parameter()][string]$token
+    )
+    $params = @{'limit' = $limit }
+    if ($clientId) { $params['clientId'] = $clientId }
+    if ($userId) { $params['userId'] = $userId }
+    if ($token) { $params['token'] = $token }
+    return (invoke-sumo -path "oauthConsents" -method GET -session $sumo_session -v 'v1' -params $params)
+}
+
+
+<#
+    .DESCRIPTION
+    /v1/oauthConsents/{consentId},delete - Delete (revoke) an OAuth consent (Beta)
+
+    .PARAMETER sumo_session
+    Specify a session, defaults to $sumo_session
+
+    .PARAMETER id
+    The OAuth consent ID to delete/revoke.
+
+    .OUTPUTS
+    PSCustomObject.
+#>
+function Remove-OAuthConsentById {
+    Param(
+        [parameter()][SumoAPISession]$sumo_session = $sumo_session,
+        [parameter(mandatory = $True)]$id
+    )
+    return (invoke-sumo -path "oauthConsents/$id" -method DELETE -session $sumo_session -v 'v1')
+}
+#endregion oauth.ps1
+
+#region partitions.ps1
 # auto generated by srcgen partitions 11/17/2020 2:22:05 PM 
 
 
@@ -4506,10 +4885,9 @@ function Get-Partitions {
      )
      return (invoke-sumo -path "partitions/$id/decommission" -method POST -session $sumo_session -v 'v1' )
  }
- 
- 
+#endregion partitions.ps1
 
-######################################################### permissions.ps1 functions ##############################################################
+#region permissions.ps1
 <#
     .DESCRIPTION
     /v2/content/{id}/permissions,get
@@ -4590,9 +4968,9 @@ function Set-ContentPermissionsRemoveById {
     )
     return (invoke-sumo -path "content/$id/permissions/remove" -method PUT -session $sumo_session -v 'v2' -body $body )
 }
- 
+#endregion permissions.ps1
 
-######################################################### roles.ps1 functions ##############################################################
+#region roles.ps1
 # auto generated by srcgen roles 11/20/2020 9:17:48 AM 
 
 
@@ -4785,12 +5163,9 @@ function Set-RoleUserById {
     )
     return (invoke-sumo -path "roles/$roleId/users/$userId" -method PUT -session $sumo_session -v 'v1'  )
 }
- 
- 
+#endregion roles.ps1
 
-######################################################### saml.ps1 functions ##############################################################
-
-######################################################### scheduledviews.ps1 functions ##############################################################
+#region scheduledviews.ps1
 
 # /v1/scheduledViews
 
@@ -4811,8 +5186,9 @@ function get-scheduledViews {
     )
     return (invoke-sumo -path "scheduledViews" -session $sumo_session -v 'v1')
 }
+#endregion scheduledviews.ps1
 
-######################################################### searchjob.ps1 functions ##############################################################
+#region searchjob.ps1
 # an alternative to the sumologic powerhshell sdk start-searchjob
 
 <#
@@ -5356,6 +5732,10 @@ function get-SearchJobResult {
                 write-host "job: $jobid $($job_state.state) after $($tries * $poll_secs) seconds."
                 break
             }
+            elseif ($job_state.state -in @('CANCELLED', 'FORCE PAUSED')) {
+                # terminal: the job will never reach DONE GATHERING RESULTS, so stop polling now
+                break
+            }
             else {
                 Start-Sleep -Seconds $poll_secs
             }
@@ -5370,7 +5750,7 @@ function get-SearchJobResult {
     }   
     Write-Verbose "job poll completed: status: $($job_state.state) jobId: $jobid"
     if ($job_state.state -ne 'DONE GATHERING RESULTS') {
-        Write-Error "Job failed or timed out for job: $jobid `n $($job_state | out-string) after $($tries * $poll_secs) seconds." -ErrorAction Stop; 
+        Write-Error "$(_GetSumoJobFailureMessage -what "search job $jobid" -jobState $job_state -tries $tries -status $job_state.state)`n$($job_state | out-string)" -ErrorAction Stop; 
         return 
     }
     $job_state  | Add-Member -NotePropertyName id -NotePropertyValue $jobid -Force
@@ -5545,11 +5925,11 @@ function New-SearchBatchJob {
                 }
 
                 if ($result.pendingErrors) { 
-                    foreach ($error in $result.pendingErrors) {
-                        if($pendingErrors["$error"]) {
-                            $pendingErrors["$error"]=$pendingErrors["$error"] + 1
+                    foreach ($pendingError in $result.pendingErrors) {
+                        if($pendingErrors["$pendingError"]) {
+                            $pendingErrors["$pendingError"]=$pendingErrors["$pendingError"] + 1
                         } else {
-                            $pendingErrors["$error"]=1
+                            $pendingErrors["$pendingError"]=1
                         }
                         $errors = $errors + 1
                     }
@@ -5578,9 +5958,9 @@ function New-SearchBatchJob {
     Write-Verbose ($result | convertto-json | Out-String)
     return $result 
 }
+#endregion searchjob.ps1
 
-
-######################################################### slos.ps1 functions ##############################################################
+#region slos.ps1
 
 <#
     .DESCRIPTION
@@ -5710,7 +6090,7 @@ function Get-SloTree {
          [parameter(Mandatory = $False)][bool]$pathProperty = $True
      )
 
-     if ($id -eq $null) {
+     if ($null -eq $id) {
         $node = Get-SlosRootFolder
      } else {
         $node = Get-SloById -id $id
@@ -5735,8 +6115,9 @@ function Get-SloTree {
     }
      return [Array]$slos
 }
+#endregion slos.ps1
 
-######################################################### sources.ps1 functions ##############################################################
+#region sources.ps1
 
 <#
     .DESCRIPTION
@@ -5781,12 +6162,9 @@ function get-sourceById {
     )
     return (invoke-sumo -path "collectors/$id/sources/$sourceid" -session $sumo_session -v $v )
 }
+#endregion sources.ps1
 
-######################################################### tokens.ps1 functions ##############################################################
-
-######################################################### transformationrules.ps1 functions ##############################################################
-
-######################################################### users.ps1 functions ##############################################################
+#region users.ps1
 # auto generated by srcgen users 11/20/2020 9:17:48 AM 
 
 
@@ -5930,7 +6308,7 @@ function Get-Users {
  <#
      .DESCRIPTION
      /v1/users/{id}/email/requestChange,post
-     An email with an activation link is sent to the user?s new email address. The user must click the link in the email within seven days to complete the email address change, or the link will expire.
+     An email with an activation link is sent to the user’s new email address. The user must click the link in the email within seven days to complete the email address change, or the link will expire.
  
      .PARAMETER sumo_session
      Specify a session, defaults to $sumo_session
@@ -6036,190 +6414,199 @@ function Get-Users {
      )
      return (invoke-sumo -path "users/$id/unlock" -method POST -session $sumo_session -v 'v1' )
  }
- 
+#endregion users.ps1
 
-
-######################################################### Export Functions ##############################################################
-#Export-ModuleMember -Cmdlet new-ContentSession
-#Export-ModuleMember -Cmdlet Resolve-SumoEndpoint
-#Export-ModuleMember -Cmdlet Hide-SumoSecrets
-#Export-ModuleMember -Function getQueryString
-#Export-ModuleMember -Cmdlet invoke-sumo
-#Export-ModuleMember -Cmdlet copy-proppy
-#Export-ModuleMember -Function convertSumoDecimalContentIdToHexId
-#Export-ModuleMember -Cmdlet New-MultipartBoundary
-#Export-ModuleMember -Cmdlet New-MultipartContent
-#Export-ModuleMember -Function getArrayIndex 
-#Export-ModuleMember -Function batchReplace
-#Export-ModuleMember -Cmdlet Get-AccessKey
-#Export-ModuleMember -Cmdlet New-AccessKey
-#Export-ModuleMember -Cmdlet Get-AccessKeyPersonal
-#Export-ModuleMember -Cmdlet Remove-AccessKeyById
-#Export-ModuleMember -Cmdlet Set-AccessKeyById
-#Export-ModuleMember -Cmdlet Get-AccountStatus
-#Export-ModuleMember -Cmdlet Get-AccountSubdomain
-#Export-ModuleMember -Cmdlet Get-AccountUsageForecast
-#Export-ModuleMember -Cmdlet Start-AccountUsageReport
-#Export-ModuleMember -Cmdlet Get-AccountUsageReportJobStatus
-#Export-ModuleMember -Cmdlet Get-Apps
-#Export-ModuleMember -Cmdlet Get-AppInstallStatusById
-#Export-ModuleMember -Cmdlet Get-AppById
-#Export-ModuleMember -Cmdlet New-AppInstallById
-#Export-ModuleMember -Cmdlet Install-SumoApp
-#Export-ModuleMember -Cmdlet get-collectors
-#Export-ModuleMember -Cmdlet get-offlineCollectors
-#Export-ModuleMember -Cmdlet get-collectorById
-#Export-ModuleMember -Cmdlet get-collectorByName
-#Export-ModuleMember -Cmdlet Get-Connections
-#Export-ModuleMember -Cmdlet New-Connection
-#Export-ModuleMember -Cmdlet New-ConnectionTest
-#Export-ModuleMember -Cmdlet Remove-ConnectionById
-#Export-ModuleMember -Cmdlet Get-ConnectionById
-#Export-ModuleMember -Cmdlet Set-ConnectionById
-#Export-ModuleMember -Cmdlet get-ContentByPath
-#Export-ModuleMember -Cmdlet get-ContentPath
-#Export-ModuleMember -Cmdlet start-ContentExportJob
-#Export-ModuleMember -Cmdlet get-ContentExportJobStatus
-#Export-ModuleMember -Cmdlet get-ContentExportJobResult
-#Export-ModuleMember -Cmdlet get-ExportContent
-#Export-ModuleMember -Cmdlet start-ContentCopyJob
-#Export-ModuleMember -Cmdlet get-ContentCopyJobStatus
-#Export-ModuleMember -Cmdlet start-ContentImportJob
-#Export-ModuleMember -Cmdlet Get-ContentFoldersImportStatusById
-#Export-ModuleMember -Cmdlet Move-ContentById
-#Export-ModuleMember -Cmdlet Get-ContentFolderById
-#Export-ModuleMember -Cmdlet Set-ContentFoldersById
-#Export-ModuleMember -Cmdlet Get-Dashboards
-#Export-ModuleMember -Cmdlet New-Dashboard
-#Export-ModuleMember -Cmdlet Remove-DashboardById
-#Export-ModuleMember -Cmdlet Get-DashboardById
-#Export-ModuleMember -Cmdlet Set-DashboardById
-#Export-ModuleMember -Cmdlet Get-DashboardContentIdById
-#Export-ModuleMember -Cmdlet Edit-DashboardPanelQueries
-#Export-ModuleMember -Cmdlet New-DashboardReportJob
-#Export-ModuleMember -Cmdlet Get-DashboardReportJobsResultById
-#Export-ModuleMember -Cmdlet Get-DashboardReportJobsStatusById
-#Export-ModuleMember -Cmdlet Export-DashboardReport
-#Export-ModuleMember -Cmdlet Get-ExtractionRules
-#Export-ModuleMember -Cmdlet New-ExtractionRule
-#Export-ModuleMember -Cmdlet Remove-ExtractionRuleById
-#Export-ModuleMember -Cmdlet Get-ExtractionRuleById
-#Export-ModuleMember -Cmdlet Set-ExtractionRuleById
-#Export-ModuleMember -Cmdlet Get-Fields
-#Export-ModuleMember -Cmdlet New-Field
-#Export-ModuleMember -Cmdlet Get-FieldsBuiltin
-#Export-ModuleMember -Cmdlet Get-FieldBuiltinById
-#Export-ModuleMember -Cmdlet Get-FieldsDropped
-#Export-ModuleMember -Cmdlet Get-FieldsQuota
-#Export-ModuleMember -Cmdlet Remove-FieldById
-#Export-ModuleMember -Cmdlet Get-FieldById
-#Export-ModuleMember -Cmdlet Set-FieldDisableById
-#Export-ModuleMember -Cmdlet Set-FieldEnableById
-#Export-ModuleMember -Cmdlet get-Folder
-#Export-ModuleMember -Cmdlet get-PersonalFolder
-#Export-ModuleMember -Cmdlet get-GlobalFolder
-#Export-ModuleMember -Cmdlet get-adminRecommended
-#Export-ModuleMember -Cmdlet get-folderJobStatus
-#Export-ModuleMember -Cmdlet get-folderJobResult
-#Export-ModuleMember -Cmdlet get-folderGlobalContent
-#Export-ModuleMember -Cmdlet new-folder
-#Export-ModuleMember -Cmdlet Get-HealthEvents
-#Export-ModuleMember -Cmdlet Get-HealthEventResources
-#Export-ModuleMember -Cmdlet Get-hierarchies
-#Export-ModuleMember -Cmdlet New-hierarchy
-#Export-ModuleMember -Cmdlet Remove-hierarchyById
-#Export-ModuleMember -Cmdlet Get-hierarchyById
-#Export-ModuleMember -Cmdlet Get-IngestBudgetsv1
-#Export-ModuleMember -Cmdlet New-IngestBudgetsv1
-#Export-ModuleMember -Cmdlet Remove-IngestBudgetv1ById
-#Export-ModuleMember -Cmdlet Get-IngestBudgetv1ById
-#Export-ModuleMember -Cmdlet Set-IngestBudgetv1ById
-#Export-ModuleMember -Cmdlet Get-IngestBudgetv1CollectorsById
-#Export-ModuleMember -Cmdlet Remove-IngestBudgetv1CollectorsById
-#Export-ModuleMember -Cmdlet Set-IngestBudgetv1CollectorsById
-#Export-ModuleMember -Cmdlet Reset-IngestBudgetv1UsageResetById
-#Export-ModuleMember -Cmdlet Get-IngestBudgetsv2
-#Export-ModuleMember -Cmdlet New-IngestBudgetsv2
-#Export-ModuleMember -Cmdlet Remove-IngestBudgetv2ById
-#Export-ModuleMember -Cmdlet Get-IngestBudgetv2ById
-#Export-ModuleMember -Cmdlet Set-IngestBudgetv2ById
-#Export-ModuleMember -Cmdlet Reset-IngestBudgetv2UsageResetById
-#Export-ModuleMember -Cmdlet Get-LogSearchesEstimatedUsage
-#Export-ModuleMember -Cmdlet New-LookupTable
-#Export-ModuleMember -Cmdlet Get-LookupTableJobsStatusById
-#Export-ModuleMember -Cmdlet Remove-LookupTableById
-#Export-ModuleMember -Cmdlet Get-LookupTableById
-#Export-ModuleMember -Cmdlet Set-LookupTableById
-#Export-ModuleMember -Cmdlet Remove-LookupTableRowById
-#Export-ModuleMember -Cmdlet New-LookupTableRowById
-#Export-ModuleMember -Cmdlet New-LookupTableTruncateById
-#Export-ModuleMember -Cmdlet Set-LookupTableFromCsv
-#Export-ModuleMember -Cmdlet Get-MetricsAlertMonitors
-#Export-ModuleMember -Cmdlet New-MetricsAlertMonitor
-#Export-ModuleMember -Cmdlet Remove-MetricsAlertMonitorById
-#Export-ModuleMember -Cmdlet Get-MetricsAlertMonitorById
-#Export-ModuleMember -Cmdlet Set-MetricsAlertMonitorById
-#Export-ModuleMember -Cmdlet New-MetricsAlertMonitorMuteById
-#Export-ModuleMember -Cmdlet New-MetricsAlertMonitorUnmuteById
-#Export-ModuleMember -Cmdlet New-MetricsSearch
-#Export-ModuleMember -Cmdlet Remove-MetricsSearchById
-#Export-ModuleMember -Cmdlet Get-MetricsSearchById
-#Export-ModuleMember -Cmdlet Set-MetricsSearchById
-#Export-ModuleMember -Cmdlet Get-MonitorsBulkByIds
-#Export-ModuleMember -Cmdlet Get-MonitorsObjectByPath
-#Export-ModuleMember -Cmdlet Get-MonitorsRoot
-#Export-ModuleMember -Cmdlet Get-MonitorsSearch
-#Export-ModuleMember -Cmdlet Get-MonitorsUsageInfo
-#Export-ModuleMember -Cmdlet Remove-MonitorById
-#Export-ModuleMember -Cmdlet Get-MonitorsObjectById
-#Export-ModuleMember -Cmdlet Set-MonitorById
-#Export-ModuleMember -Cmdlet Copy-MonitorById
-#Export-ModuleMember -Cmdlet Get-MonitorExportById
-#Export-ModuleMember -Cmdlet Move-MonitorById
-#Export-ModuleMember -Cmdlet Get-MonitorsObjectPathById
-#Export-ModuleMember -Cmdlet New-MonitorImportById
-#Export-ModuleMember -Cmdlet Get-Partitions
-#Export-ModuleMember -Cmdlet New-Partition
-#Export-ModuleMember -Cmdlet Get-PartitionById
-#Export-ModuleMember -Cmdlet Set-PartitionById
-#Export-ModuleMember -Cmdlet New-PartitionCancelRetentionUpdateById
-#Export-ModuleMember -Cmdlet Set-PartitionDecommissionById
-#Export-ModuleMember -Cmdlet Get-ContentPermissionsById
-#Export-ModuleMember -Cmdlet Set-ContentPermissionsAddById
-#Export-ModuleMember -Cmdlet Set-ContentPermissionsRemoveById
-#Export-ModuleMember -Cmdlet Get-Roles
-#Export-ModuleMember -Cmdlet New-Role
-#Export-ModuleMember -Cmdlet Remove-RoleById
-#Export-ModuleMember -Cmdlet Get-RoleById
-#Export-ModuleMember -Cmdlet Set-RoleById
-#Export-ModuleMember -Cmdlet Remove-RoleUserById
-#Export-ModuleMember -Cmdlet Set-RoleUserById
-#Export-ModuleMember -Cmdlet get-scheduledViews
-#Export-ModuleMember -Cmdlet get-epochDate 
-#Export-ModuleMember -Cmdlet get-DateStringFromEpoch 
-#Export-ModuleMember -Cmdlet get-timeslices 
-#Export-ModuleMember -Function sumotime
-#Export-ModuleMember -Function sumolast
-#Export-ModuleMember -Function epocvalidation 
-#Export-ModuleMember -Cmdlet New-SearchQuery
-#Export-ModuleMember -Cmdlet New-SearchJob
-#Export-ModuleMember -Cmdlet get-SearchJobStatus
-#Export-ModuleMember -Cmdlet Export-SearchJobEvents
-#Export-ModuleMember -Cmdlet get-SearchJobResult
-#Export-ModuleMember -Cmdlet New-SearchBatchJob
-#Export-ModuleMember -Cmdlet Get-SlosRootFolder
-#Export-ModuleMember -Cmdlet Get-SloById
-#Export-ModuleMember -Cmdlet Get-SloPathById
-#Export-ModuleMember -Cmdlet Get-SloByPath
-#Export-ModuleMember -Cmdlet Get-SloTree
-#Export-ModuleMember -Cmdlet get-sources
-#Export-ModuleMember -Cmdlet get-sourceById
-#Export-ModuleMember -Cmdlet Get-Users
-#Export-ModuleMember -Cmdlet New-User
-#Export-ModuleMember -Cmdlet Remove-UserById
-#Export-ModuleMember -Cmdlet Get-UserById
-#Export-ModuleMember -Cmdlet Set-UserById
-#Export-ModuleMember -Cmdlet New-UserEmailRequestChangeById
-#Export-ModuleMember -Cmdlet Set-UserMfaDisableById
-#Export-ModuleMember -Cmdlet Reset-UserPasswordById
-#Export-ModuleMember -Cmdlet Set-UserUnlockById
+Export-ModuleMember -Function @(
+    'batchReplace'
+    'convertSumoDecimalContentIdToHexId'
+    'Copy-MonitorById'
+    'copy-proppy'
+    'Edit-DashboardPanelQueries'
+    'epocvalidation'
+    'Export-DashboardReport'
+    'Export-SearchJobEvents'
+    'Get-AccessKey'
+    'Get-AccessKeyPersonal'
+    'Get-AccountStatus'
+    'Get-AccountSubdomain'
+    'Get-AccountUsageForecast'
+    'Get-AccountUsageReportJobStatus'
+    'get-adminRecommended'
+    'Get-AppById'
+    'Get-AppInstallStatusById'
+    'Get-Apps'
+    'get-collectorById'
+    'get-collectorByName'
+    'get-collectors'
+    'Get-ConnectionById'
+    'Get-Connections'
+    'get-ContentByPath'
+    'get-ContentCopyJobStatus'
+    'get-ContentExportJobResult'
+    'get-ContentExportJobStatus'
+    'Get-ContentFolderById'
+    'Get-ContentFoldersImportStatusById'
+    'get-ContentPath'
+    'Get-ContentPermissionsById'
+    'Get-DashboardById'
+    'Get-DashboardContentIdById'
+    'Get-DashboardReportJobsResultById'
+    'Get-DashboardReportJobsStatusById'
+    'Get-Dashboards'
+    'get-DateStringFromEpoch'
+    'get-epochDate'
+    'get-ExportContent'
+    'Get-ExtractionRuleById'
+    'Get-ExtractionRules'
+    'Get-FieldBuiltinById'
+    'Get-FieldById'
+    'Get-Fields'
+    'Get-FieldsBuiltin'
+    'Get-FieldsDropped'
+    'Get-FieldsQuota'
+    'get-Folder'
+    'get-folderGlobalContent'
+    'get-folderJobResult'
+    'get-folderJobStatus'
+    'get-GlobalFolder'
+    'Get-HealthEventResources'
+    'Get-HealthEvents'
+    'Get-hierarchies'
+    'Get-hierarchyById'
+    'Get-IngestBudgetsv1'
+    'Get-IngestBudgetsv2'
+    'Get-IngestBudgetv1ById'
+    'Get-IngestBudgetv1CollectorsById'
+    'Get-IngestBudgetv2ById'
+    'Get-LogSearchesEstimatedUsage'
+    'Get-LookupTableById'
+    'Get-LookupTableJobsStatusById'
+    'Get-MetricsAlertMonitorById'
+    'Get-MetricsAlertMonitors'
+    'Get-MetricsSearchById'
+    'Get-MonitorExportById'
+    'Get-MonitorsBulkByIds'
+    'Get-MonitorsObjectById'
+    'Get-MonitorsObjectByPath'
+    'Get-MonitorsObjectPathById'
+    'Get-MonitorsRoot'
+    'Get-MonitorsSearch'
+    'Get-MonitorsUsageInfo'
+    'Get-OAuthClientById'
+    'Get-OAuthClients'
+    'Get-OAuthConsents'
+    'Get-OAuthScopes'
+    'get-offlineCollectors'
+    'Get-PartitionById'
+    'Get-Partitions'
+    'get-PersonalFolder'
+    'Get-RoleById'
+    'Get-Roles'
+    'get-scheduledViews'
+    'get-SearchJobResult'
+    'get-SearchJobStatus'
+    'Get-SloById'
+    'Get-SloByPath'
+    'Get-SloPathById'
+    'Get-SlosRootFolder'
+    'Get-SloTree'
+    'get-sourceById'
+    'get-sources'
+    'get-timeslices'
+    'Get-UserById'
+    'Get-Users'
+    'getArrayIndex'
+    'getQueryString'
+    'Hide-SumoSecrets'
+    'Install-SumoApp'
+    'invoke-sumo'
+    'Move-ContentById'
+    'Move-MonitorById'
+    'New-AccessKey'
+    'New-AppInstallById'
+    'New-Connection'
+    'New-ConnectionTest'
+    'new-ContentSession'
+    'New-Dashboard'
+    'New-DashboardReportJob'
+    'New-ExtractionRule'
+    'New-Field'
+    'new-folder'
+    'New-hierarchy'
+    'New-IngestBudgetsv1'
+    'New-IngestBudgetsv2'
+    'New-LookupTable'
+    'New-LookupTableRowById'
+    'New-LookupTableTruncateById'
+    'New-MetricsAlertMonitor'
+    'New-MetricsAlertMonitorMuteById'
+    'New-MetricsAlertMonitorUnmuteById'
+    'New-MetricsSearch'
+    'New-MonitorImportById'
+    'New-MultipartBoundary'
+    'New-MultipartContent'
+    'New-OAuthClient'
+    'New-Partition'
+    'New-PartitionCancelRetentionUpdateById'
+    'New-Role'
+    'New-SearchBatchJob'
+    'New-SearchJob'
+    'New-SearchQuery'
+    'New-User'
+    'New-UserEmailRequestChangeById'
+    'Remove-AccessKeyById'
+    'Remove-ConnectionById'
+    'Remove-DashboardById'
+    'Remove-ExtractionRuleById'
+    'Remove-FieldById'
+    'Remove-hierarchyById'
+    'Remove-IngestBudgetv1ById'
+    'Remove-IngestBudgetv1CollectorsById'
+    'Remove-IngestBudgetv2ById'
+    'Remove-LookupTableById'
+    'Remove-LookupTableRowById'
+    'Remove-MetricsAlertMonitorById'
+    'Remove-MetricsSearchById'
+    'Remove-MonitorById'
+    'Remove-OAuthClientById'
+    'Remove-OAuthConsentById'
+    'Remove-RoleById'
+    'Remove-RoleUserById'
+    'Remove-UserById'
+    'Reset-IngestBudgetv1UsageResetById'
+    'Reset-IngestBudgetv2UsageResetById'
+    'Reset-OAuthClientSecretById'
+    'Reset-UserPasswordById'
+    'Resolve-SumoEndpoint'
+    'Set-AccessKeyById'
+    'Set-ConnectionById'
+    'Set-ContentFoldersById'
+    'Set-ContentPermissionsAddById'
+    'Set-ContentPermissionsRemoveById'
+    'Set-DashboardById'
+    'Set-ExtractionRuleById'
+    'Set-FieldDisableById'
+    'Set-FieldEnableById'
+    'Set-IngestBudgetv1ById'
+    'Set-IngestBudgetv1CollectorsById'
+    'Set-IngestBudgetv2ById'
+    'Set-LookupTableById'
+    'Set-LookupTableFromCsv'
+    'Set-MetricsAlertMonitorById'
+    'Set-MetricsSearchById'
+    'Set-MonitorById'
+    'Set-OAuthClientById'
+    'Set-PartitionById'
+    'Set-PartitionDecommissionById'
+    'Set-RoleById'
+    'Set-RoleUserById'
+    'Set-UserById'
+    'Set-UserMfaDisableById'
+    'Set-UserUnlockById'
+    'Start-AccountUsageReport'
+    'start-ContentCopyJob'
+    'start-ContentExportJob'
+    'start-ContentImportJob'
+    'sumolast'
+    'sumotime'
+)

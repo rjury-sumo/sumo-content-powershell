@@ -127,7 +127,7 @@ function Get-SloTree {
          [parameter(Mandatory = $False)][bool]$pathProperty = $True
      )
 
-     if ($id -eq $null) {
+     if ($null -eq $id) {
         $node = Get-SlosRootFolder
      } else {
         $node = Get-SloById -id $id
