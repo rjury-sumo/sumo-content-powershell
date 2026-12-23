@@ -28,6 +28,16 @@ or multiple sessions:
 $test = new-ContentSession -endpoint 'au'
 $live = new-ContentSession -endpoint 'us2' -accessid $env:accessidlive -accesskey $env:accesskeylive
 ```
+## collector management
+List, report on and upgrade collectors, and add or update sources on many collectors at once.
+- **New to this? Start with the step-by-step [collector upgrade guide](docs/collector-upgrade-guide.md)**: connecting, finding and filtering collectors, a practice run, upgrading and checking the results.
+- All commands and options: [docs/collectors.md](docs/collectors.md).
+```
+Get-CollectorVersionReport -Summary
+Invoke-CollectorUpgrade -ToVersion latest -BatchSize 5 -WhatIf
+get-collectors -All | Find-Collector -Name 'web-*' | Add-SourceToCollector -Path ./library/source-hostmetrics.json
+```
+
 ## running in docker
 You can use the pre-compiled docker image (ubuntu 24.04 with PowerShell 7.6 LTS, runs as a non-root user), or build it with `docker build -t sumo-content-powershell .`
 To run
@@ -39,6 +49,7 @@ get-PersonalFolder
 ```
 
 # docs
+ - [collector-upgrade-guide.md](docs/collector-upgrade-guide.md) - step-by-step guide to upgrading collectors
  - [collectors.md](docs/collectors.md)
  - [connection_and_sessions.md](docs/connection_and_sessions.md)
  - [content.md](docs/content.md)
@@ -62,6 +73,7 @@ get-PersonalFolder
  - [slos.md](docs/slos.md)
  - [sources.md](docs/sources.md)
  - [users.md](docs/users.md)
+ - [dev notes and plans](docs/dev)
 
 # examples
 see ./examples for example scripts
@@ -70,7 +82,11 @@ see ./examples for example scripts
 The [library](./library) folder has json files for many common API formats and examples.
 
 # included APIs
-So far included are followling apis where most endpoints are coded.  Each API has it's own ps.1 code file:
+Each API has its own .ps1 file in [sumo-content-powershell](./sumo-content-powershell): access keys, account, apps,
+collectors (including upgrades and bulk source changes), connections, content, dashboards, field extraction rules,
+fields, folders, health events, hierarchies, ingest budgets, log search estimated usage, lookup tables, metric alert
+monitors, metric search, monitors, OAuth clients, partitions, permissions, roles, scheduled views, search jobs, SLOs,
+sources and users.
 
 # Build notes
 ## Build the docker container

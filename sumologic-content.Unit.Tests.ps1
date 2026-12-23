@@ -11,6 +11,18 @@ BeforeAll {
     }
 
     $unitSession = [SumoAPISession]::new('https://api.au.sumologic.com', $null, 'unit', 'false', '0000000000000001')
+
+    # collector management test helpers
+    function New-FakeCollector([long]$id, [string]$version = '19.500-1', [string]$type = 'Installable', [bool]$alive = $true, [string]$sync = 'UI', [string]$name) {
+        if (-not $name) { $name = "c$id" }
+        [pscustomobject]@{ id = $id; name = $name; collectorType = $type; collectorVersion = $version; alive = $alive; sourceSyncMode = $sync; category = 'cat' }
+    }
+    function ConvertTo-FakeJson($obj) { ConvertTo-Json -InputObject $obj -Depth 20 -Compress }
+    # query string value from a URI
+    function Get-QueryValue([string]$uri, [string]$name) {
+        if ($uri -match "[?&]$name=([^&]*)") { return [uri]::UnescapeDataString($Matches[1]) }
+        return $null
+    }
 }
 
 Describe "Resolve-SumoEndpoint" -Tag 'unit' {
@@ -426,5 +438,406 @@ Describe "Export-DashboardReport result check (BUG-06)" -Tag 'unit' {
     It "has no Pester commands in module source" {
         $hits = Select-String -Path "$PSScriptRoot/sumo-content-powershell/*.ps1" -Pattern '\|\s*Should\s+-' -Exclude '_build.ps1'
         $hits | Should -BeNullOrEmpty
+    }
+}
+
+# ---------------------------------------------------------------- collector management (collectors.ps1, sources.ps1)
+# helpers New-FakeCollector, ConvertTo-FakeJson and Get-QueryValue are defined in the top BeforeAll
+
+Describe "collector helpers" -Tag 'unit', 'collectors' {
+
+    Context "_ConvertToSumoBody" {
+        It "wraps a bare object" {
+            (_ConvertToSumoBody -InputObject ([pscustomobject]@{ name = 'a' }) -Root source).source.name | Should -Be 'a'
+        }
+        It "keeps an already wrapped object" {
+            $b = _ConvertToSumoBody -InputObject @{ source = @{ name = 'a' } } -Root source
+            $b.source.name | Should -Be 'a'
+            $b.source.PSObject.Properties.Name | Should -Not -Contain 'source'
+        }
+        It "parses a JSON string and a file" {
+            (_ConvertToSumoBody -InputObject '{"name":"j"}' -Root source).source.name | Should -Be 'j'
+            $f = Join-Path $TestDrive 's.json'
+            '{"api.version":"v1","source":{"name":"f"}}' | Set-Content $f
+            (_ConvertToSumoBody -Path $f -Root source).source.name | Should -Be 'f'
+        }
+        It "rejects arrays and 'sources' lists" {
+            { _ConvertToSumoBody -InputObject '[{"name":"a"},{"name":"b"}]' -Root source } | Should -Throw '*one source per call*'
+            { _ConvertToSumoBody -InputObject @(@{ name = 'a' }, @{ name = 'b' }) -Root source } | Should -Throw '*one source per call*'
+            { _ConvertToSumoBody -InputObject '{"sources":[{"name":"a"}]}' -Root source } | Should -Throw "*'sources' list*"
+        }
+        It "throws on a missing file or invalid JSON" {
+            { _ConvertToSumoBody -Path (Join-Path $TestDrive 'nope.json') -Root source } | Should -Throw '*file not found*'
+            { _ConvertToSumoBody -InputObject '{not json' -Root source } | Should -Throw '*not valid JSON*'
+        }
+        It "does not modify the caller's object" {
+            $o = [pscustomobject]@{ name = 'a' }
+            $b = _ConvertToSumoBody -InputObject $o -Root source
+            $b.source.name = 'changed'
+            $o.name | Should -Be 'a'
+        }
+    }
+
+    Context "_InvokeSumoV1" {
+        It "returns Ok, parsed content and the ETag" {
+            Mock Invoke-WebRequest { New-FakeResponse '{"collector":{"id":1}}' -headers @{ ETag = @('"abc"') } }
+            $r = _InvokeSumoV1 -session $unitSession -path 'collectors/1'
+            $r.Ok | Should -BeTrue
+            $r.Content.collector.id | Should -Be 1
+            $r.ETag | Should -Be '"abc"'
+            Should -Invoke Invoke-WebRequest -Times 1 -Exactly -ParameterFilter { $Uri -eq 'https://api.au.sumologic.com/api/v1/collectors/1' }
+        }
+        It "sends If-Match together with the default headers" {
+            Mock Invoke-WebRequest { New-FakeResponse '{}' }
+            $null = _InvokeSumoV1 -session $unitSession -path 'collectors/1' -method PUT -body @{ a = 1 } -etag '"e1"'
+            Should -Invoke Invoke-WebRequest -Times 1 -Exactly -ParameterFilter {
+                $Headers['If-Match'] -eq '"e1"' -and $Headers['content-type'] -eq 'application/json' -and $Headers['isAdminMode'] -eq 'false'
+            }
+        }
+        It "throws a clear message when there is no session" {
+            { _InvokeSumoV1 -session $null -path 'collectors' } | Should -Throw '*run new-ContentSession first*'
+            { Get-CollectorLatestVersion -sumo_session $null } | Should -Throw '*run new-ContentSession first*'
+        }
+        It "returns Ok = false with the API message instead of throwing" {
+            Mock Invoke-WebRequest { New-FakeResponse '{"id":"R1","code":"collectors.invalid","message":"bad thing"}' -status 400 -description 'Bad Request' }
+            $r = $null
+            { $script:r = _InvokeSumoV1 -session $unitSession -path 'collectors/1' -ErrorAction Stop } | Should -Not -Throw
+            $script:r.Ok | Should -BeFalse
+            $script:r.StatusCode | Should -Be 400
+            $script:r.Message | Should -Match 'bad thing'
+        }
+    }
+
+    Context "_GetSumoV1Paged and listing" {
+        BeforeEach {
+            $script:fleet = 1..2500 | ForEach-Object { New-FakeCollector $_ }
+            Mock Invoke-WebRequest {
+                $offset = [int](Get-QueryValue $Uri 'offset')
+                $limit = [int](Get-QueryValue $Uri 'limit')
+                $page = @($script:fleet | Select-Object -Skip $offset -First $limit)
+                New-FakeResponse (ConvertTo-FakeJson @{ collectors = $page })
+            }
+        }
+        It "get-collectors -All pages through 2,500 collectors in 3 calls" {
+            $all = @(get-collectors -All -sumo_session $unitSession)
+            $all.Count | Should -Be 2500
+            Should -Invoke Invoke-WebRequest -Times 3 -Exactly
+            foreach ($o in 0, 1000, 2000) {
+                Should -Invoke Invoke-WebRequest -Times 1 -Exactly -ParameterFilter { (Get-QueryValue $Uri 'offset') -eq "$o" -and (Get-QueryValue $Uri 'limit') -eq '1000' }
+            }
+        }
+        It "get-collectors -All -Filter passes the API filter" {
+            $null = get-collectors -All -Filter installed -sumo_session $unitSession
+            Should -Invoke Invoke-WebRequest -Times 3 -Exactly -ParameterFilter { (Get-QueryValue $Uri 'filter') -eq 'installed' }
+        }
+        It "get-collectors with no arguments still makes one call with limit 100" {
+            @(get-collectors -sumo_session $unitSession).Count | Should -Be 100
+            Should -Invoke Invoke-WebRequest -Times 1 -Exactly -ParameterFilter { (Get-QueryValue $Uri 'limit') -eq '100' -and (Get-QueryValue $Uri 'offset') -eq '0' }
+        }
+        It "throws instead of returning a partial list when a page fails" {
+            Mock Invoke-WebRequest {
+                if ((Get-QueryValue $Uri 'offset') -eq '1000') { return New-FakeResponse '{"message":"boom"}' -status 400 }
+                New-FakeResponse (ConvertTo-FakeJson @{ collectors = @($script:fleet | Select-Object -First 1000) })
+            }
+            { get-collectors -All -sumo_session $unitSession } | Should -Throw '*boom*'
+        }
+    }
+
+    Context "get-offlineCollectors" {
+        It "returns the collectors (the old version returned nothing when there were any) and passes aliveBeforeDays" {
+            Mock Invoke-WebRequest { New-FakeResponse (ConvertTo-FakeJson @{ collectors = @((New-FakeCollector 1 -alive $false), (New-FakeCollector 2 -alive $false)) }) }
+            $r = @(get-offlineCollectors -AliveBeforeDays 30 -sumo_session $unitSession)
+            $r.Count | Should -Be 2
+            $r[0].id | Should -Be 1
+            Should -Invoke Invoke-WebRequest -Times 1 -Exactly -ParameterFilter { (Get-QueryValue $Uri 'aliveBeforeDays') -eq '30' }
+        }
+        It "makes a call with no query parameters by default, as before" {
+            Mock Invoke-WebRequest { New-FakeResponse '{"collectors":[]}' }
+            @(get-offlineCollectors -sumo_session $unitSession).Count | Should -Be 0
+            Should -Invoke Invoke-WebRequest -Times 1 -Exactly -ParameterFilter { $Uri -eq 'https://api.au.sumologic.com/api/v1/collectors/offline' }
+        }
+    }
+}
+
+Describe "Find-Collector" -Tag 'unit', 'collectors' {
+    BeforeAll {
+        $script:set = @(
+            (New-FakeCollector 1 -name 'prod-web' -version '19.500-1')
+            (New-FakeCollector 2 -name 'prod-db' -version '19.541-5')
+            (New-FakeCollector 3 -name 'dev-web' -version '19.500-1' -alive $false)
+            (New-FakeCollector 4 -name 'prod-hosted' -type 'Hosted' -version '')
+        )
+    }
+    It "combines every condition with AND" {
+        $r = @($script:set | Find-Collector -Name 'prod-*' -Version '19.500-1')
+        $r.Count | Should -Be 1
+        $r[0].id | Should -Be 1
+    }
+    It "emits each collector once even when it matches several patterns" {
+        @($script:set | Find-Collector -Name 'prod-*', '*-web' -Alive $true).id | Should -Be @(1, 2, 4)
+        @($script:set + $script:set | Find-Collector -Name '*web*').Count | Should -Be 2
+    }
+    It "filters by id, type, alive = false and a script block" {
+        @($script:set | Find-Collector -Id 2, 4).id | Should -Be @(2, 4)
+        @($script:set | Find-Collector -CollectorType Hosted).id | Should -Be @(4)
+        @($script:set | Find-Collector -Alive $false).id | Should -Be @(3)
+        @($script:set | Find-Collector -FilterScript { $_.id -gt 2 }).id | Should -Be @(3, 4)
+    }
+}
+
+Describe "collector upgrades" -Tag 'unit', 'collectors', 'upgrade' {
+    BeforeEach {
+        # two release lines, each with a latest, and a duplicated version: as the live API returns
+        $script:targetsJson = '{"targets":[{"version":"19.525-63","latest":true},{"version":"19.500-1","latest":false},{"version":"19.541-5","latest":false},{"version":"19.541-5","latest":true}]}'
+        Mock Start-Sleep {}
+        $script:upgradable = @()
+        $script:statusCode = { param($collectorId) 2 }   # Succeeded
+        $script:statusHttp = 200
+        $script:postHttp = 202
+        Mock Invoke-WebRequest {
+            switch -Wildcard ($Uri) {
+                '*/collectors/upgrades/targets' { return New-FakeResponse $script:targetsJson }
+                '*/collectors/upgrades/collectors*' { return New-FakeResponse (ConvertTo-FakeJson @{ collectors = @($script:upgradable) }) }
+                '*/collectors/upgrades' {
+                    if ($script:postHttp -ne 202) { return New-FakeResponse '{"message":"cannot upgrade"}' -status $script:postHttp }
+                    $cid = ($Body | ConvertFrom-Json).collectorId
+                    return New-FakeResponse "{`"id`":`"up-$cid`",`"link`":{}}" -status 202
+                }
+                '*/collectors/upgrades/up-*' {
+                    if ($script:statusHttp -ne 200) { return New-FakeResponse '{"message":"status error"}' -status $script:statusHttp }
+                    $cid = ($Uri -split 'up-')[-1]
+                    $code = & $script:statusCode $cid
+                    return New-FakeResponse "{`"upgrade`":{`"id`":`"up-$cid`",`"collectorId`":$cid,`"status`":$code,`"message`":`"m$code`"}}"
+                }
+                default { throw "unexpected call $Method $Uri" }
+            }
+        }
+    }
+
+    It "Get-CollectorUpgradeTarget lists each version once" {
+        $t = @(Get-CollectorUpgradeTarget -sumo_session $unitSession)
+        $t.Count | Should -Be 3
+        $t.version | Should -Be @('19.500-1', '19.525-63', '19.541-5')
+        ($t | Where-Object version -eq '19.541-5').latest | Should -BeTrue
+    }
+    It "Get-CollectorLatestVersion returns the highest version marked latest" {
+        Get-CollectorLatestVersion -sumo_session $unitSession | Should -Be '19.541-5'
+    }
+    It "Get-CollectorLatestVersion throws when no version is latest" {
+        $script:targetsJson = '{"targets":[{"version":"19.500-1","latest":false}]}'
+        { Get-CollectorLatestVersion -sumo_session $unitSession } | Should -Throw '*did not mark any version as latest*'
+    }
+    It "Get-UpgradableCollector resolves latest and passes toVersion" {
+        $script:upgradable = @(New-FakeCollector 1)
+        @(Get-UpgradableCollector -ToVersion latest -sumo_session $unitSession).Count | Should -Be 1
+        Should -Invoke Invoke-WebRequest -Times 1 -Exactly -ParameterFilter { $Uri -like '*/upgrades/collectors*' -and (Get-QueryValue $Uri 'toVersion') -eq '19.541-5' }
+    }
+    It "Start-CollectorUpgrade returns the upgrade id and pipes to Get-CollectorUpgradeStatus" {
+        $s = Start-CollectorUpgrade -Id 7 -ToVersion latest -sumo_session $unitSession | Get-CollectorUpgradeStatus -sumo_session $unitSession
+        $s.id | Should -Be 'up-7'
+        $s.StatusName | Should -Be 'Succeeded'
+        Should -Invoke Invoke-WebRequest -Times 1 -Exactly -ParameterFilter { $Method -eq 'POST' -and ($Body | ConvertFrom-Json).toVersion -eq '19.541-5' }
+    }
+
+    It "upgrades 23 collectors in batches of 10, 10 and 3" {
+        $script:upgradable = 1..23 | ForEach-Object { New-FakeCollector $_ }
+        $r = @(Invoke-CollectorUpgrade -ToVersion latest -BatchSize 10 -Force -sumo_session $unitSession)
+        $r.Count | Should -Be 23
+        @($r | Where-Object Status -eq 'Success').Count | Should -Be 23
+        ($r | Group-Object Batch | ForEach-Object Count) | Should -Be @(10, 10, 3)
+        $r[0].FromVersion | Should -Be '19.500-1'
+        $r[0].ToVersion | Should -Be '19.541-5'
+        Should -Invoke Invoke-WebRequest -Times 23 -Exactly -ParameterFilter { $Method -eq 'POST' }
+    }
+    It "skips collectors at the version and ones that are not upgradable, without a POST" {
+        $script:upgradable = @(New-FakeCollector 1)
+        $in = @((New-FakeCollector 1), (New-FakeCollector 2 -version '19.541-5'), (New-FakeCollector 3))
+        $r = @($in | Invoke-CollectorUpgrade -ToVersion '19.541-5' -Force -sumo_session $unitSession)
+        ($r | Where-Object Id -eq 1).Status | Should -Be 'Success'
+        ($r | Where-Object Id -eq 2).Message | Should -Match 'already at version'
+        ($r | Where-Object Id -eq 3).Message | Should -Match 'not upgradable'
+        Should -Invoke Invoke-WebRequest -Times 1 -Exactly -ParameterFilter { $Method -eq 'POST' }
+    }
+    It "-WhatIf sends no POST and reports WhatIf" {
+        $script:upgradable = 1..3 | ForEach-Object { New-FakeCollector $_ }
+        $r = @(Invoke-CollectorUpgrade -ToVersion latest -WhatIf -sumo_session $unitSession)
+        $r.Status | Should -Be @('WhatIf', 'WhatIf', 'WhatIf')
+        Should -Invoke Invoke-WebRequest -Times 0 -Exactly -ParameterFilter { $Method -eq 'POST' }
+    }
+    It "marks upgrades that don't finish in time as TimedOut" {
+        $script:upgradable = @(New-FakeCollector 1)
+        $script:statusCode = { param($c) 6 }   # Progressing forever
+        $script:clock = [datetime]'2026-01-01'
+        Mock _GetSumoUtcNow { $script:clock = $script:clock.AddMinutes(1); $script:clock }
+        $r = Invoke-CollectorUpgrade -ToVersion latest -TimeoutMinutes 5 -Force -sumo_session $unitSession
+        $r.Status | Should -Be 'TimedOut'
+        $r.Message | Should -Match 'Progressing'
+    }
+    It "marks a task Unresponsive only after 3 failed status checks in a row" {
+        $script:upgradable = @(New-FakeCollector 1)
+        $script:statusHttp = 500
+        $r = Invoke-CollectorUpgrade -ToVersion latest -Force -sumo_session $unitSession
+        $r.Status | Should -Be 'Unresponsive'
+        Should -Invoke Invoke-WebRequest -Times 3 -Exactly -ParameterFilter { $Uri -like '*/upgrades/up-*' }
+    }
+    It "reports a failed upgrade and stops after that batch" {
+        $script:upgradable = 1..3 | ForEach-Object { New-FakeCollector $_ }
+        $script:statusCode = { param($c) 3 }   # Failed
+        $r = @(Invoke-CollectorUpgrade -ToVersion latest -BatchSize 1 -Force -sumo_session $unitSession -WarningAction SilentlyContinue)
+        ($r | Where-Object Id -eq 1).Status | Should -Be 'Failed'
+        ($r | Where-Object Id -eq 1).Message | Should -Match 'm3'
+        @($r | Where-Object Status -eq 'Skipped').Count | Should -Be 2
+        Should -Invoke Invoke-WebRequest -Times 1 -Exactly -ParameterFilter { $Method -eq 'POST' }
+    }
+    It "-ContinueOnBatchFailure carries on after a failed batch" {
+        $script:upgradable = 1..3 | ForEach-Object { New-FakeCollector $_ }
+        $script:statusCode = { param($c) if ($c -eq '1') { 3 } else { 2 } }
+        $r = @(Invoke-CollectorUpgrade -ToVersion latest -BatchSize 1 -ContinueOnBatchFailure -Force -sumo_session $unitSession)
+        $r.Status | Should -Be @('Failed', 'Success', 'Success')
+    }
+    It "reports a rejected upgrade request as Failed with the API message" {
+        $script:upgradable = @(New-FakeCollector 1)
+        $script:postHttp = 400
+        $r = Invoke-CollectorUpgrade -ToVersion latest -Force -sumo_session $unitSession
+        $r.Status | Should -Be 'Failed'
+        $r.Message | Should -Match 'cannot upgrade'
+    }
+}
+
+Describe "collector version report" -Tag 'unit', 'collectors' {
+    It "reports installed collectors only and summarises by version" {
+        Mock Invoke-WebRequest { New-FakeResponse '{"targets":[{"version":"19.541-5","latest":true}]}' } -ParameterFilter { $Uri -like '*/upgrades/targets' }
+        $in = @((New-FakeCollector 1 -version '19.541-5'), (New-FakeCollector 2 -version '19.500-1' -alive $false), (New-FakeCollector 3 -version '19.541-5'), (New-FakeCollector 4 -type Hosted -version ''))
+        @($in | Get-CollectorVersionReport -sumo_session $unitSession).Count | Should -Be 3
+        $s = @($in | Get-CollectorVersionReport -Summary -sumo_session $unitSession)
+        $s[0].Version | Should -Be '19.541-5'
+        $s[0].Count | Should -Be 2
+        $s[0].IsLatest | Should -BeTrue
+        $s[1].Offline | Should -Be 1
+        ($s | Measure-Object Count -Sum).Sum | Should -Be 3
+    }
+}
+
+Describe "sources" -Tag 'unit', 'collectors', 'sources' {
+    BeforeEach {
+        Mock Start-Sleep {}
+        $script:sources = @([pscustomobject]@{ id = 11; name = 'web'; sourceType = 'HTTP'; category = 'old' })
+        Mock Invoke-WebRequest {
+            if ($Method -eq 'GET' -and $Uri -match '/collectors/\d+/sources/(\d+)$') {
+                $s = $script:sources | Where-Object id -eq ([int]$Matches[1])
+                return New-FakeResponse (ConvertTo-FakeJson @{ source = $s }) -headers @{ ETag = @('"e1"') }
+            }
+            if ($Method -eq 'GET' -and $Uri -match '/collectors/\d+/sources') { return New-FakeResponse (ConvertTo-FakeJson @{ sources = @($script:sources) }) }
+            if ($Method -eq 'PUT') { return New-FakeResponse $Body }
+            if ($Method -eq 'POST') { return New-FakeResponse '{"source":{"id":99,"name":"new"}}' -status 201 }
+            if ($Method -eq 'DELETE') { return New-FakeResponse '' }
+            throw "unexpected call $Method $Uri"
+        }
+    }
+
+    It "Set-Source sends If-Match and the source id" {
+        $r = Set-Source -CollectorId 1 -SourceId 11 -Body @{ name = 'web'; sourceType = 'HTTP'; category = 'new' } -sumo_session $unitSession
+        $r.category | Should -Be 'new'
+        Should -Invoke Invoke-WebRequest -Times 1 -Exactly -ParameterFilter {
+            $Method -eq 'PUT' -and $Headers['If-Match'] -eq '"e1"' -and ($Body | ConvertFrom-Json).source.id -eq 11 -and $Uri -like '*/v1/collectors/1/sources/11'
+        }
+    }
+    It "Set-Source -WhatIf sends nothing" {
+        Set-Source -CollectorId 1 -SourceId 11 -Body @{ name = 'web' } -WhatIf -sumo_session $unitSession
+        Should -Invoke Invoke-WebRequest -Times 0 -Exactly
+    }
+    It "New-Source posts the wrapped body" {
+        (New-Source -CollectorId 1 -Body @{ name = 'new'; sourceType = 'HTTP' } -sumo_session $unitSession).id | Should -Be 99
+        Should -Invoke Invoke-WebRequest -Times 1 -Exactly -ParameterFilter { $Method -eq 'POST' -and ($Body | ConvertFrom-Json).source.name -eq 'new' }
+    }
+    It "Remove-Source deletes, and takes Get-CollectorSource output from the pipeline" {
+        New-FakeCollector 1 -type Hosted | Get-CollectorSource -sumo_session $unitSession | Remove-Source -Force -sumo_session $unitSession
+        Should -Invoke Invoke-WebRequest -Times 1 -Exactly -ParameterFilter { $Method -eq 'DELETE' -and $Uri -like '*/collectors/1/sources/11' }
+    }
+    It "get-sources -Download asks for local configuration format" {
+        $null = get-sources -id 1 -Download -sumo_session $unitSession
+        Should -Invoke Invoke-WebRequest -Times 1 -Exactly -ParameterFilter { (Get-QueryValue $Uri 'download') -eq 'true' }
+    }
+
+    It "Get-CollectorSource outputs one flat row per source" {
+        $r = @(New-FakeCollector 1 -type Hosted | Get-CollectorSource -IncludeDefinition -sumo_session $unitSession)
+        $r.Count | Should -Be 1
+        $r[0].CollectorName | Should -Be 'c1'
+        $r[0].SourceId | Should -Be 11
+        $r[0].Definition.category | Should -Be 'old'
+    }
+
+    It "Update-SourceOnCollector does the ETag GET/PUT per matching source" {
+        $r = New-FakeCollector 1 | Update-SourceOnCollector -SourceName 'web' -Body @{ name = 'web'; sourceType = 'HTTP'; category = 'new' } -Force -sumo_session $unitSession
+        $r.Status | Should -Be 'Success'
+        Should -Invoke Invoke-WebRequest -Times 1 -Exactly -ParameterFilter { $Method -eq 'PUT' -and $Headers['If-Match'] -eq '"e1"' -and ($Body | ConvertFrom-Json).source.id -eq 11 }
+    }
+    It "Update-SourceOnCollector reports NotFound when no source matches, and supports wildcards" {
+        (New-FakeCollector 1 | Update-SourceOnCollector -SourceName 'nope' -Body @{ name = 'x' } -Force -sumo_session $unitSession).Status | Should -Be 'NotFound'
+        (New-FakeCollector 1 | Update-SourceOnCollector -SourceName 'w*' -Match Wildcard -Body @{ name = 'x' } -Force -sumo_session $unitSession).Status | Should -Be 'Success'
+    }
+    It "bulk source changes skip ineligible collectors: <case>" -ForEach @(
+        @{ case = 'local JSON config'; c = { New-FakeCollector 1 -sync 'Json' }; match = 'local JSON' }
+        @{ case = 'offline'; c = { New-FakeCollector 1 -alive $false }; match = 'offline' }
+    ) {
+        $col = & $c
+        ($col | Update-SourceOnCollector -SourceName 'web' -Body @{ name = 'web' } -Force -sumo_session $unitSession).Message | Should -Match $match
+        ($col | Add-SourceToCollector -Body @{ name = 'new' } -Force -sumo_session $unitSession).Status | Should -Be 'Skipped'
+        Should -Invoke Invoke-WebRequest -Times 0 -Exactly
+    }
+    It "Add-SourceToCollector adds to eligible collectors and skips ones that already have the name" {
+        $r = @((New-FakeCollector 1), (New-FakeCollector 2 -type Hosted)) | Add-SourceToCollector -Body @{ name = 'new'; sourceType = 'HTTP' } -Force -sumo_session $unitSession
+        $r.Status | Should -Be @('Success', 'Success')
+        $r[0].SourceId | Should -Be 99
+        (New-FakeCollector 1 | Add-SourceToCollector -Body @{ name = 'web' } -Force -sumo_session $unitSession).Message | Should -Match 'exists'
+        $null = New-FakeCollector 3 | Add-SourceToCollector -Body @{ name = 'web' } -AllowDuplicateName -Force -sumo_session $unitSession
+        Should -Invoke Invoke-WebRequest -Times 3 -Exactly -ParameterFilter { $Method -eq 'POST' }
+    }
+    It "Add-SourceToCollector -WhatIf sends no POST" {
+        (New-FakeCollector 1 | Add-SourceToCollector -Body @{ name = 'new' } -WhatIf -sumo_session $unitSession).Status | Should -Be 'WhatIf'
+        Should -Invoke Invoke-WebRequest -Times 0 -Exactly -ParameterFilter { $Method -eq 'POST' }
+    }
+}
+
+Describe "collector CRUD" -Tag 'unit', 'collectors' {
+    BeforeEach {
+        Mock Start-Sleep {}
+        Mock Invoke-WebRequest {
+            if ($Method -eq 'GET' -and $Uri -like '*/collectors/offline*') { return New-FakeResponse (ConvertTo-FakeJson @{ collectors = @((New-FakeCollector 5 -alive $false), (New-FakeCollector 6 -alive $false)) }) }
+            if ($Method -eq 'GET') { return New-FakeResponse (ConvertTo-FakeJson @{ collector = (New-FakeCollector 1 -type Hosted) }) -headers @{ ETag = @('"c1"') } }
+            if ($Method -eq 'PUT') { return New-FakeResponse $Body }
+            if ($Method -eq 'POST') { return New-FakeResponse $Body -status 201 }
+            if ($Method -eq 'DELETE' -and $Uri -like '*/collectors/404') { return New-FakeResponse '{"message":"not found"}' -status 404 }
+            if ($Method -eq 'DELETE') { return New-FakeResponse '' }
+            throw "unexpected call $Method $Uri"
+        }
+    }
+    It "Set-Collector sends If-Match and the collector id" {
+        $r = Set-Collector -Id 1 -Body @{ name = 'c1'; category = 'new' } -sumo_session $unitSession
+        $r.category | Should -Be 'new'
+        Should -Invoke Invoke-WebRequest -Times 1 -Exactly -ParameterFilter { $Method -eq 'PUT' -and $Headers['If-Match'] -eq '"c1"' -and ($Body | ConvertFrom-Json).collector.id -eq 1 }
+    }
+    It "New-HostedCollector posts a Hosted collector" {
+        (New-HostedCollector -Name 'h1' -Category 'x' -sumo_session $unitSession).collectorType | Should -Be 'Hosted'
+    }
+    It "Remove-Collector takes collectors from the pipeline and reports each one" {
+        $r = @((New-FakeCollector 1), (New-FakeCollector 404)) | Remove-Collector -Force -sumo_session $unitSession
+        $r.Status | Should -Be @('Success', 'NotFound')
+        $r[0].Name | Should -Be 'c1'
+    }
+    It "Remove-Collector -WhatIf sends no DELETE" {
+        (New-FakeCollector 1 | Remove-Collector -WhatIf -sumo_session $unitSession).Status | Should -Be 'WhatIf'
+        Should -Invoke Invoke-WebRequest -Times 0 -Exactly
+    }
+    It "Remove-OfflineCollectors -WhatIf lists the collectors and sends no DELETE" {
+        $r = @(Remove-OfflineCollectors -AliveBeforeDays 30 -WhatIf -sumo_session $unitSession)
+        $r.Count | Should -Be 2
+        $r.Status | Should -Be @('WhatIf', 'WhatIf')
+        Should -Invoke Invoke-WebRequest -Times 0 -Exactly -ParameterFilter { $Method -eq 'DELETE' }
+    }
+    It "Remove-OfflineCollectors deletes with aliveBeforeDays" {
+        $r = @(Remove-OfflineCollectors -AliveBeforeDays 30 -Force -sumo_session $unitSession)
+        $r.Status | Should -Be @('Success', 'Success')
+        Should -Invoke Invoke-WebRequest -Times 1 -Exactly -ParameterFilter { $Method -eq 'DELETE' -and (Get-QueryValue $Uri 'aliveBeforeDays') -eq '30' }
     }
 }

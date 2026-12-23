@@ -1,0 +1,23 @@
+{
+  "api.version": "v1",
+  "source": {
+    "sourceType": "SystemStats",
+    "name": "Host_Metrics",
+    "category": "host/metrics",
+    "contentType": "HostMetrics",
+    "interval": 60000,
+    "metrics": [
+      "CPU_User",
+      "CPU_Sys",
+      "CPU_Idle",
+      "Mem_Used",
+      "Mem_Free",
+      "TCP_InboundTotal",
+      "TCP_OutboundTotal",
+      "Disk_Used",
+      "Disk_UsedPercent",
+      "Net_InPackets",
+      "Net_OutPackets"
+    ]
+  }
+}
