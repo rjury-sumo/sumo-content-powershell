@@ -3,7 +3,7 @@
 Related: [best-practice-improvements.md](best-practice-improvements.md). That list's BP-13 (429/5xx retry) moves
 retry into `invoke-sumo` itself, so `_InvokeSumoV1` only needs the ETag and error handling. BP-15 shares the paging helper.
 
-Status: proposed · Target release: next minor (1.1.0, see 8a) · Scope: `sumo-content-powershell/collectors.ps1`, `sources.ps1`, `ingestbudgets.ps1`, tests, docs
+Status: implemented on `feature/collector-management` (see section 11 for differences from this plan) · Target release: next minor (1.1.0, see 8a) · Scope: `sumo-content-powershell/collectors.ps1`, `sources.ps1`, `ingestbudgets.ps1`, tests, docs
 
 ## 1. Goal
 
@@ -434,3 +434,26 @@ and link to the bulk functions in `collectors.md`. Remove or soften the note tha
 | 5 CRUD / budgets | 0.5 day |
 | 6 Build, docs, release | 0.5–1 day |
 | **Total** | **about 4–5 days** |
+
+## 11. Implementation notes (differences from the plan)
+
+- **Ingest budgets dropped.** `Add-CollectorToIngestBudget` (5.6) was not built: v1 budgets are a legacy
+  feature. `Set-IngestBudgetv1CollectorsById` still exists for one collector.
+- **Two `latest` targets.** The live targets API returns two release lines, each with a `latest` entry, and
+  repeats some versions. `Get-CollectorUpgradeTarget` lists each version once; `Get-CollectorLatestVersion`
+  returns the highest version marked latest. `Get-CollectorVersionReport -Summary` compares with that single version.
+- **`toVersion` filter works** on `collectors/upgrades/collectors` (checked live), so `Get-UpgradableCollector -ToVersion`
+  and `Invoke-CollectorUpgrade` use it, which also makes downgrades work.
+- **Hosted collectors are eligible** for the bulk source functions, as well as installed collectors that are
+  alive with `sourceSyncMode` UI. That is what lets the live test use `Update-SourceOnCollector` on a hosted collector.
+- **Confirmation.** `Invoke-CollectorUpgrade`, `Add-SourceToCollector`, `Update-SourceOnCollector` and the `Remove-*`
+  functions use `ConfirmImpact = 'High'` (they prompt by default, as `sumo_mgmt.py` does) and take `-Force`.
+  `Set-*`, `New-*` and `Start-CollectorUpgrade` are Medium.
+- **ETags** come back with a `--gzip` suffix; sending them back unchanged as `If-Match` works.
+- **Upgrades can step through an intermediate version.** Live: 19.525-63 went to 19.533-5 and then 19.541-5
+  as one upgrade task, which took about 10 minutes. The task only finishes at the target version.
+- **Live upgrade test** upgrades a real upgradable collector to latest (no downgrade back). It is skipped when
+  nothing is upgradable.
+- **Fixed on the way:** `get-offlineCollectors` returned nothing when there were offline collectors (it read
+  `.collectors` from an already unwrapped list).
+

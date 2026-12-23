@@ -1,5 +1,12 @@
 ## UNRELEASED
 ### Added
+- Collector management (docs/collectors.md), covering what the sumo_mgmt.py collector-management-client script does:
+  - listing: `get-collectors -All` (pages through every collector) and `-Filter installed|hosted|dead|alive`; `get-offlineCollectors -AliveBeforeDays`, `-All`, `-limit`, `-offset`; `Find-Collector` (client side filter on name, category, version, id, type, alive, sourceSyncMode or a script block); `Get-CollectorVersionReport` (with `-Summary`).
+  - upgrades: `Get-CollectorUpgradeTarget`, `Get-CollectorLatestVersion`, `Get-UpgradableCollector`, `Start-CollectorUpgrade`, `Get-CollectorUpgradeStatus`, and `Invoke-CollectorUpgrade` (batches, polling, timeout, stops after a failed batch, one result object per collector).
+  - sources: `New-Source`, `Set-Source` (ETag / If-Match), `Remove-Source`, `get-sources -Download`; bulk `Get-CollectorSource`, `Add-SourceToCollector` and `Update-SourceOnCollector`, which skip collectors whose sources the API can't change.
+  - collectors: `New-HostedCollector`, `Set-Collector` (ETag / If-Match), `Remove-Collector`, `Remove-OfflineCollectors`.
+  - all changes support `-WhatIf` / `-Confirm`; bulk and delete commands confirm by default (`-Force` to skip) and pause between calls (`-ThrottleMs`).
+  - examples/collector-upgrade.ps1 and library/source-hostmetrics.json.
 - invoke-sumo retries rate-limited requests (HTTP 429) for any method, and 502/503/504 or network errors for GET/HEAD/PUT/DELETE/OPTIONS, honouring Retry-After (default 3 retries, backoff 1/2/4s capped at 30s). New `-maxRetries` parameter; `-maxRetries 0` disables.
 - CI: GitHub Actions workflow (PSScriptAnalyzer, unit tests, build check; manual live test run). PSScriptAnalyzerSettings.psd1 shared with VS Code.
 
@@ -8,6 +15,7 @@
 - _build.ps1 rewritten: the version only changes with `-Bump`/`-Version`, `_`-prefixed functions are private, UTF-8 output, verification and a test import. The module now correctly exports getArrayIndex, get-epochDate, get-DateStringFromEpoch, get-timeslices and epocvalidation (the manifest listed them with a trailing space, so they were never exported).
 
 ### Fixed
+- get-offlineCollectors returned nothing whenever there were offline collectors.
 - copy-proppy: `-from` with `-to` returned a clone of `-from`, ignoring `-to`. It now clones `-to` and copies `-props` from `-from`. Objects nested deeper than 10 levels are no longer truncated. `-to` is optional as documented.
 - content export, folder, dashboard report and search job polling stop as soon as the job fails (or is cancelled) and report the API's reason, instead of polling until max tries.
 - Export-DashboardReport no longer calls Pester's `Should` (it failed for anyone without Pester loaded).

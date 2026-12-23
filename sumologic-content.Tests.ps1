@@ -117,6 +117,120 @@ Describe "sumo-content-apis-tests" {
         It "get-collectorByName -Name 'test' returns test collector"  {
             (get-collectorByName -Name 'test' ).name | Should -Be 'test'
         }
+
+        It "get-collectors -All returns at least the first page" {
+            @(get-collectors -All).Count | Should -BeGreaterOrEqual @(get-collectors).Count
+        }
+
+        It "Find-Collector -Name 'test' finds the test collector once" {
+            $r = @(get-collectors -All | Find-Collector -Name 'test')
+            $r.Count | Should -Be 1
+            $r[0].name | Should -Be 'test'
+        }
+
+        It "Get-CollectorLatestVersion is the highest version marked latest" {
+            $latest = @(Get-CollectorUpgradeTarget | Where-Object latest)
+            $latest.Count | Should -BeGreaterOrEqual 1
+            Get-CollectorLatestVersion | Should -BeIn $latest.version
+        }
+
+        It "Get-CollectorVersionReport -Summary totals equal the installed count" {
+            $installed = @(get-collectors -All -Filter installed | Find-Collector -CollectorType Installable)
+            (Get-CollectorVersionReport -Summary | Measure-Object Count -Sum).Sum | Should -Be $installed.Count
+        }
+
+        It "get-offlineCollectors -AliveBeforeDays 100 runs without error" {
+            { get-offlineCollectors -All -AliveBeforeDays 100 -ErrorAction Stop } | Should -Not -Throw
+        }
+
+        It "Remove-OfflineCollectors -WhatIf deletes nothing" {
+            # never run for real: it is account wide
+            $before = @(get-offlineCollectors -All -AliveBeforeDays 1).Count
+            $r = @(Remove-OfflineCollectors -AliveBeforeDays 1 -WhatIf)
+            $r.Count | Should -Be $before
+            @($r | Where-Object Status -ne 'WhatIf').Count | Should -Be 0
+            @(get-offlineCollectors -All -AliveBeforeDays 1).Count | Should -Be $before
+        }
+    }
+
+    Context "collector create, update, sources and delete" -tag "collectors", "sources" {
+        BeforeAll {
+            $script:pesterName = "pester-$([guid]::NewGuid())"
+            $script:hc = New-HostedCollector -Name $script:pesterName -Category 'pester/create'
+        }
+        AfterAll {
+            # clean up even when an assertion failed
+            if ($script:hc) { $null = Remove-Collector -Id $script:hc.id -Force -ErrorAction SilentlyContinue }
+        }
+
+        It "New-HostedCollector creates a hosted collector" {
+            $script:hc.name | Should -Be $script:pesterName
+            $script:hc.collectorType | Should -Be 'Hosted'
+        }
+
+        It "Set-Collector changes its category (ETag / If-Match)" {
+            $c = get-collectorById -id $script:hc.id
+            $c.category = 'pester/updated'
+            (Set-Collector -Id $script:hc.id -Body $c).category | Should -Be 'pester/updated'
+            (get-collectorById -id $script:hc.id).category | Should -Be 'pester/updated'
+        }
+
+        It "New-Source adds an HTTP source" {
+            $script:src = New-Source -CollectorId $script:hc.id -Body @{ sourceType = 'HTTP'; name = $script:pesterName; category = 'pester/source' }
+            $script:src.id | Should -Not -BeNullOrEmpty
+            $script:src.sourceType | Should -Be 'HTTP'
+        }
+
+        It "Update-SourceOnCollector changes the source category" {
+            $def = get-sourceById -id $script:hc.id -sourceid $script:src.id
+            $def.category = 'pester/source-updated'
+            $r = $script:hc | Update-SourceOnCollector -SourceName $script:pesterName -Body $def -Force
+            $r.Status | Should -Be 'Success'
+            $r.SourceId | Should -Be $script:src.id
+        }
+
+        It "Get-CollectorSource sees the change" {
+            $r = @($script:hc | Get-CollectorSource)
+            ($r | Where-Object SourceId -eq $script:src.id).Category | Should -Be 'pester/source-updated'
+        }
+
+        It "Add-SourceToCollector skips a source name that already exists" {
+            ($script:hc | Add-SourceToCollector -Body @{ sourceType = 'HTTP'; name = $script:pesterName } -Force).Status | Should -Be 'Skipped'
+        }
+
+        It "Remove-Source removes it" {
+            Remove-Source -CollectorId $script:hc.id -SourceId $script:src.id -Force -ErrorAction Stop
+            @($script:hc | Get-CollectorSource).Count | Should -Be 0
+        }
+
+        It "Remove-Collector deletes the collector" {
+            (Remove-Collector -Id $script:hc.id -Name $script:hc.name -Force).Status | Should -Be 'Success'
+            $script:hc = $null
+        }
+    }
+
+    Context "collector upgrades" -tag "collectors", "upgrade" {
+        # needs an installed, alive collector that is not at the latest version. Upgrades it for real.
+        BeforeAll {
+            $script:latestVersion = Get-CollectorLatestVersion
+            $script:upTarget = @(Get-UpgradableCollector -ToVersion $script:latestVersion) | Select-Object -First 1
+        }
+
+        It "Invoke-CollectorUpgrade -WhatIf changes nothing" {
+            if (-not $script:upTarget) { Set-ItResult -Skipped -Because 'no collector is upgradable to the latest version'; return }
+            $r = $script:upTarget | Invoke-CollectorUpgrade -ToVersion latest -WhatIf
+            $r.Status | Should -Be 'WhatIf'
+            (get-collectorById -id $script:upTarget.id).collectorVersion | Should -Be $script:upTarget.collectorVersion
+        }
+
+        It "Invoke-CollectorUpgrade upgrades one collector to latest" {
+            if (-not $script:upTarget) { Set-ItResult -Skipped -Because 'no collector is upgradable to the latest version'; return }
+            $r = $script:upTarget | Invoke-CollectorUpgrade -ToVersion latest -Force -PollSeconds 15 -TimeoutMinutes 20
+            $r.FromVersion | Should -Be $script:upTarget.collectorVersion
+            $r.ToVersion | Should -Be $script:latestVersion
+            $r.Status | Should -Be 'Success' -Because $r.Message
+            (get-collectorById -id $script:upTarget.id).collectorVersion | Should -Be $script:latestVersion
+        }
     }
 
     Context "sources" -tag "sources" {
